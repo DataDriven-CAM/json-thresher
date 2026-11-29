@@ -34,14 +34,84 @@
 
 namespace sylvanmats::metaphrase{
 
-    // Allocation-free rule generator using structural concatenation
-    template<cairns::fixed_string RuleName, cairns::fixed_string Body>
-    consteval auto make_gbnf_rule() {
-        constexpr auto sep = cairns::fixed_string(" ::= ");
-        constexpr auto nl  = cairns::fixed_string("\n");
-        return RuleName + sep + Body + nl;
+    template <size_t N>
+    constexpr void append_regex_as_gbnf(cairns::fixed_string<N>& out, std::u8string_view pattern) {
+        size_t i = 0;
+        if (!pattern.empty() && pattern[i] == u8'^') {
+            i++;
+        }
+
+        size_t length = pattern.size();
+        if (length > 0 && pattern[length - 1] == u8'$') {
+            length--;
+        }
+
+        bool in_brackets = false;
+        while (i < length) {
+            const char c = static_cast<char>(pattern[i]);
+
+            if (c == '[' && (i == 0 || pattern[i - 1] != u8'\\')) {
+                in_brackets = true;
+                out += c;
+                i++;
+                continue;
+            }
+
+            if (c == ']' && in_brackets && (i == 0 || pattern[i - 1] != u8'\\')) {
+                in_brackets = false;
+                out += c;
+                i++;
+                continue;
+            }
+
+            if (in_brackets) {
+                out += c;
+                i++;
+                continue;
+            }
+
+            if (i + 2 < length && c == '(' && pattern[i + 1] == u8'?' && pattern[i + 2] == u8':') {
+                out += " ( ";
+                i += 3;
+                continue;
+            }
+
+            if (c == '\\' && i + 1 < length) {
+                char next = static_cast<char>(pattern[i + 1]);
+                if (next == 'd')      { out += "[0-9]"; i += 2; continue; }
+                if (next == 'w')      { out += "[a-zA-Z0-9_]"; i += 2; continue; }
+                if (next == 's')      { out += "[ \\t\\n\\r]"; i += 2; continue; }
+
+                // Escaped literal character (e.g. \. or \- or \+) -> quoted GBNF literal
+                out += " \"";
+                if (next == '"' || next == '\\') {
+                    out += '\\'; // Escape quote or backslash inside GBNF double quotes
+                }
+                out += next;
+                out += "\" ";
+                i += 2;
+                continue;
+            }
+
+            if (c == '+' || c == '*' || c == '?' || c == '(' || c == ')' || c == '|') {
+                out += c;
+                i++;
+                continue;
+            }
+
+            out += " \"";
+            out += c;
+            out += "\" ";
+            i++;
+        }
     }
 
+    template <size_t N>
+    constexpr void append_regex_as_quoted_gbnf(cairns::fixed_string<N>& out, std::u8string_view pattern) {
+        out += "\"\\\"\" ";
+        append_regex_as_gbnf(out, pattern);
+        out += " \"\\\"\"";
+    }
 
 // Layout descriptors
     enum OBJECT_TYPE{
@@ -186,6 +256,7 @@ namespace sylvanmats::metaphrase{
         size_t min_length = 0;                  // String lower bound ("minLength")
         size_t max_length = std::numeric_limits<size_t>::max(); // String upper bound ("maxLength")
         std::u8string_view pattern{};           // Regex constraint ("pattern" or "format")
+        std::u8string_view format{};
     };
 
     struct RawEdge {
@@ -202,7 +273,7 @@ namespace sylvanmats::metaphrase{
         size_t target_rule_slot;
     };
 
-    struct GBNFTailFeatures {
+    struct gbnf_tail_features {
         bool needs_email     = false;
         bool needs_uri       = false;
         bool needs_date_time = false;
@@ -224,6 +295,7 @@ struct pending_required_entry {
 template <size_t AccumulatorSize, size_t MaxDepth = 64>
 struct gbnf_emitter {
     cairns::fixed_string<AccumulatorSize> out{};
+    gbnf_tail_features tail_features{};
 
     struct object_emit_state {
         size_t prop_count = 0;
@@ -236,8 +308,34 @@ struct gbnf_emitter {
 
     EDGE_KIND incoming_edge = EDGE_KIND::EDGE_KIND_NONE;
 
-    constexpr void emit_primitive_type(SCHEMA_TYPE mask) noexcept {
-        uint8_t bits = static_cast<uint8_t>(mask);
+    constexpr void emit_string_constraint(const jobject& obj) noexcept {
+        if (!obj.pattern.empty()) {
+            append_regex_as_quoted_gbnf(out, obj.pattern);
+        } else if (!obj.format.empty()) {
+            out += resolve_string_rule(obj.format);
+        } else {
+            out += "string";
+        }
+    }
+
+    constexpr std::string_view resolve_string_rule(std::u8string_view fmt) noexcept {
+        if (fmt == u8"email") {
+            tail_features.needs_email = true;
+            return "format-email";
+        }
+        if (fmt == u8"uri") {
+            tail_features.needs_uri = true;
+            return "format-uri";
+        }
+        if (fmt == u8"date-time") {
+            tail_features.needs_date_time = true;
+            return "format-date-time";
+        }
+        return "string";
+    }
+
+    constexpr void emit_primitive_type(const jobject& obj) noexcept {
+        uint8_t bits = static_cast<uint8_t>(obj.type_mask);
         if (bits == 0) {
             out += "value";
             return;
@@ -247,15 +345,19 @@ struct gbnf_emitter {
         if (multi) out += "( ";
 
         bool first = true;
+        if (has_type(obj.type_mask, SCHEMA_TYPE_STRING)) {
+            emit_string_constraint(obj);
+            first = false;
+        }
+
         auto emit_one = [&](SCHEMA_TYPE flag, std::string_view rule) {
-            if (has_type(mask, flag)) {
+            if (has_type(obj.type_mask, flag)) {
                 if (!first) out += " | ";
                 out += rule;
                 first = false;
             }
         };
 
-        emit_one(SCHEMA_TYPE_STRING,  "string");
         emit_one(SCHEMA_TYPE_INTEGER, "integer");
         emit_one(SCHEMA_TYPE_NUMBER,  "number");
         emit_one(SCHEMA_TYPE_BOOLEAN, "boolean");
@@ -276,10 +378,8 @@ struct gbnf_emitter {
         }
 
         // Treat children of a "properties" wrapper vertex as direct object properties
-        bool is_property = (incoming_edge == EDGE_KIND::EDGE_KIND_PROPERTIES) ||
-                        (!edge_stack.empty() && edge_stack.back() == EDGE_KIND::EDGE_KIND_PROPERTIES);
-
-        edge_stack.push(is_property ? EDGE_KIND::EDGE_KIND_PROPERTIES : incoming_edge);
+        const bool is_property = (incoming_edge == EDGE_KIND::EDGE_KIND_PROPERTIES);
+        edge_stack.push(incoming_edge);
 
         // 1. Top-level GBNF production header (direct child of silent #0 ROOT)
         if (obj.parent_id == 0) {
@@ -321,13 +421,18 @@ struct gbnf_emitter {
 
         // 4. Node body by schema type (only emit "value" if leaf with no child edges!)
         if (has_type(obj.type_mask, SCHEMA_TYPE_OBJECT)) {
-            out += "\"{\" ws ";
-            obj_stack.emplace(0, false);
+            if (child_count == 0 && obj.additional_properties) {
+                // Open object with no declared properties -> delegate directly to built-in `object` rule
+                out += "object";
+            } else {
+                out += "\"{\" ws ";
+                obj_stack.emplace(0, false);
+            }
         } else if (has_type(obj.type_mask, SCHEMA_TYPE_ARRAY)) {
             out += "\"[\" ws ( ";
             array_item_start_stack.push(out.size());
         } else if (obj.type_mask != SCHEMA_TYPE_ANY || child_count == 0) {
-            emit_primitive_type(obj.type_mask);
+            emit_primitive_type(obj);
         }
     }
 
@@ -353,10 +458,12 @@ struct gbnf_emitter {
 
         // Close object or array container
         if (has_type(obj.type_mask, SCHEMA_TYPE_OBJECT)) {
-            if (!obj_stack.empty()) {
-                obj_stack.pop();
+            if (!(child_count == 0 && obj.additional_properties)) {
+                if (!obj_stack.empty()) {
+                    obj_stack.pop();
+                }
+                out += " ws \"}\"";
             }
-            out += " ws \"}\"";
         } else if (has_type(obj.type_mask, SCHEMA_TYPE_ARRAY)) {
             size_t item_start = out.size();
             if (!array_item_start_stack.empty()) {
@@ -414,7 +521,6 @@ struct gbnf_emitter {
             std::array<size_t, MaxNodes> child_counts{};
             child_counts.fill(0);
 
-            GBNFTailFeatures tail_features{};
             size_t cursor = 0;
             size_t keyStart=0;
             size_t keyEnd=0;
@@ -501,7 +607,7 @@ struct gbnf_emitter {
                         current_key=u8"root";
                     }
                     EDGE_KIND edge_kind=getEdgeKind(std::get<1>(vertices[parentStack.back().vertex_id]).key);
-                    if(std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind==EDGE_KIND_PROPERTIES || std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind==EDGE_KIND_REF)
+                    if(std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind==EDGE_KIND_PROPERTIES || std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind==EDGE_KIND_REF || std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind==EDGE_KIND_ITEMS)
                         edge_kind=std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind;
                     while(std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind==EDGE_KIND_DEFINITIONS && parentStack.size()>1)parentStack.pop();
                     size_t parent_id=parentStack.back().vertex_id;
@@ -520,7 +626,7 @@ struct gbnf_emitter {
                     }
                     keyStart = 0;
                     keyEnd = 0;
-                    if(schemaContext==MODE_DATAKEY || !is_schema_keyword(current_key))
+                    if(schemaContext==MODE_DATAKEY || std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind==EDGE_KIND_ITEMS || !is_schema_keyword(current_key))
                         parentStack.emplace(std::get<1>(vertices.back()).id, parentStack.size(), edge_kind, schemaContext, is_schema_object(current_key));
                     else{
                         parentStack.back().edge_kind=parentStack.back().edge_kind;
@@ -591,6 +697,9 @@ struct gbnf_emitter {
                         //     size_t owner_id = parentStack[parentStack.size()-1].vertex_id;
                         //     pendingRequired.emplace(owner_id, jsonBuffer.substr(startOffset, cursor - startOffset));
                         // }
+                        else if(edge_kind==EDGE_KIND_FORMAT){
+                            std::get<1>(vertices[parentStack.back().vertex_id]).format=jsonBuffer.substr(startOffset, cursor - startOffset);
+                        }
                         else if(edge_kind==EDGE_KIND_TYPE){
                             std::get<1>(vertices[parentStack.back().vertex_id]).type_mask|=parse_schema_type_token(jsonBuffer.substr(startOffset, cursor - startOffset));
                         }
@@ -639,10 +748,10 @@ struct gbnf_emitter {
                               || current_key == u8"tsType" || current_key == u8"examples" || current_key == u8"vocabulary")) {
                             cursor++;
                             if (current_key == u8"examples" || current_key == u8"default") {
-                                gbnfAcc.append(u8"# Skip keyword branch: ");
-                                gbnfAcc.append(current_key);
-                                gbnfAcc.append(u8" ");
-                                gbnfAcc.append_int(cursor);
+                                // gbnfAcc.append(u8"# Skip keyword branch: ");
+                                // gbnfAcc.append(current_key);
+                                // gbnfAcc.append(u8" ");
+                                // gbnfAcc.append_int(cursor);
                                 // 1. Skip past the colon and any leading formatting whitespace
                                 while (cursor < jsonBuffer.size() && 
                                     (jsonBuffer[cursor] == ':' || jsonBuffer[cursor] == ' ' || 
@@ -706,9 +815,9 @@ struct gbnf_emitter {
                                         cursor++;
                                     }
                                 }
-                                gbnfAcc.append(" ");
-                                gbnfAcc.append_int(cursor);
-                                gbnfAcc.append("\n");
+                                // gbnfAcc.append(" ");
+                                // gbnfAcc.append_int(cursor);
+                                // gbnfAcc.append("\n");
                                 continue; // Safely jump directly to your next valid schema property key!
                             }
                             continue;
@@ -728,9 +837,17 @@ struct gbnf_emitter {
                             size_t owner_id = parentStack.back().vertex_id;
                             pendingRequired.emplace(owner_id, jsonBuffer.substr(startOffset, cursor - startOffset));
                         }
+                        else if(edge_kind==EDGE_KIND_ITEMS){
+                            std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind=edge_kind;
+                            std::get<1>(vertices[parentStack.back().vertex_id]).value=jsonBuffer.substr(startOffset, cursor - startOffset);
+                        }
                         else if(edge_kind==EDGE_KIND_TYPE){
                             std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind=edge_kind;
                             std::get<1>(vertices[parentStack.back().vertex_id]).type_mask|=parse_schema_type_token(jsonBuffer.substr(startOffset, cursor - startOffset));
+                        }
+                        else if(edge_kind==EDGE_KIND_FORMAT){
+                            std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind=edge_kind;
+                            std::get<1>(vertices[parentStack.back().vertex_id]).format=jsonBuffer.substr(startOffset, cursor - startOffset);
                         }
                         else if(schemaContext==MODE_DATAKEY || edge_kind==EDGE_KIND_PROPERTIES || edge_kind==EDGE_KIND_REF || edge_kind==EDGE_KIND_TYPE || !is_schema_keyword(current_key)){
                             vertices.emplace(idx1, jobject{.obj_type=JSON_STRING, .context=schemaContext, .id=idx1, .parent_id=parent_id, .key=current_key, .value=jsonBuffer.substr(startOffset, cursor - startOffset), .depth=parentStack.size()});
@@ -793,15 +910,15 @@ struct gbnf_emitter {
             for (size_t i = 0; i < vertices.size(); ++i) {
                 edge_offsets[i] = running_sum;
                 running_sum += child_counts[i];
-                if (ref_table.find(std::get<1>(vertices[i]).key)) {
-                    gbnfAcc.append("#By def: ");
-                    gbnfAcc.append_int(i);
-                    gbnfAcc.append(" ::= ");
-                    gbnfAcc.append(std::get<1>(vertices[i]).key);
-                    gbnfAcc.append(" , ");
-                    gbnfAcc.append(std::get<1>(vertices[i]).value);
-                    gbnfAcc.append("\n");
-                }
+                // if (ref_table.find(std::get<1>(vertices[i]).key)) {
+                //     gbnfAcc.append("#By def: ");
+                //     gbnfAcc.append_int(i);
+                //     gbnfAcc.append(" ::= ");
+                //     gbnfAcc.append(std::get<1>(vertices[i]).key);
+                //     gbnfAcc.append(" , ");
+                //     gbnfAcc.append(std::get<1>(vertices[i]).value);
+                //     gbnfAcc.append("\n");
+                // }
             }
 
             // Set the final edge size bounds explicitly
@@ -821,32 +938,38 @@ struct gbnf_emitter {
             if(debug){
                 cairns::graph_printer<AccumulatorSize> printer{};
                 cairns::dfs(vertices, edges, printer, 0);
-                printer.out+="\n";
-                for (size_t i = 0; i < edges.size(); ++i) {
-                    printer.out+="# ";
-                    printer.out.append_uint(std::get<0>(edges[i]));
-                    printer.out+=" ";
-                    printer.out.append_uint(std::get<1>(edges[i]));
-                    printer.out+=" ";
-                    printer.out.append_uint(std::get<2>(edges[i]));
-                    printer.out+=" ";
-                    printer.out.append_uint(std::get<3>(edges[i]));
-                    printer.out+="\n";
-                }
+                // printer.out+="\n";
+                // for (size_t i = 0; i < edges.size(); ++i) {
+                //     printer.out+="# ";
+                //     printer.out.append_uint(std::get<0>(edges[i]));
+                //     printer.out+=" ";
+                //     printer.out.append_uint(std::get<1>(edges[i]));
+                //     printer.out+=" ";
+                //     printer.out.append_uint(std::get<2>(edges[i]));
+                //     printer.out+=" ";
+                //     printer.out.append_uint(std::get<3>(edges[i]));
+                //     printer.out+="\n";
+                // }
                 return printer.out;
             }
             else{
                 gbnf_emitter<AccumulatorSize> emitter{};
+                emitter.out += "# --- METAPHRASED LLAMA COMPATIBLE GBNF GRAMMAR ---\n";
+                emitter.out += "# Generated automatically from source JSON Schema definitions\n\n";
                 cairns::dfs(vertices, edges, emitter, 0);
-                //emitter.out += BUILTIN_GBNF_PRIMITIVES; // your standard ws, string, integer, number, boolean, value rules
-            if(tail_features.needs_email)emitter.out += R"(format-email ::= "\"" [a-zA-Z0-9._%+-]+ "@" [a-zA-Z0-9.-]+ "." [a-zA-Z]{2,} "\""
+                if (emitter.tail_features.needs_email) {
+                        emitter.out += R"(format-email ::= "\"" [a-zA-Z0-9._%+-]+ "@" [a-zA-Z0-9-]+ ( "." [a-zA-Z0-9-]+ )* "." [a-zA-Z] [a-zA-Z]+ "\""
 )";
-            if(tail_features.needs_uri)emitter.out += R"(format-uri ::= "\"" "https://" [a-zA-Z0-9./?=&_-]+ "\""
+                }
+                if (emitter.tail_features.needs_uri) {
+                    emitter.out += R"(format-uri ::= "\"" "https://" [a-zA-Z0-9./?=&_-]+ "\""
 )";
-            if(tail_features.needs_date_time)emitter.out += R"(format-date-time ::= "\"" [0-9]{4} "-" [0-9]{2} "-" [0-9]{2} "T" [0-9]{2} ":" [0-9]{2} ":" [0-9]{2} "Z" "\""
+                }
+                if (emitter.tail_features.needs_date_time) {
+                    emitter.out += R"(format-date-time ::= "\"" [0-9]{4} "-" [0-9]{2} "-" [0-9]{2} "T" [0-9]{2} ":" [0-9]{2} ":" [0-9]{2} "Z" "\""
 )";
-
-            emitter.out += R"(
+                }
+                emitter.out += R"(
 # --- Fundamental JSON Primitive & Structural Types ---
 ws ::= [ \t\n\r]*
 string ::= "\"" [^"\\]* "\""
@@ -1729,7 +1852,7 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
             return false;
         };
 
-        constexpr bool is_schema_object(std::u8string_view key){ return key!=u8"properties" && key!=u8"patternProperties" && key!=u8"$defs" && key!=u8"definitions" && key!=u8"dependentSchemas" && key!=u8"$ref" && key!=u8"items";};
+        constexpr bool is_schema_object(std::u8string_view key){ return key!=u8"properties" && key!=u8"patternProperties" && key!=u8"$defs" && key!=u8"definitions" && key!=u8"dependentSchemas" && key!=u8"$ref";};
 
         constexpr EDGE_KIND getEdgeKind(std::u8string_view key) {
             if (key == u8"properties") return EDGE_KIND_PROPERTIES;
@@ -1805,175 +1928,175 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
             }
         }
 
-        template<size_t VCapacity, size_t ECapacity>
-        constexpr std::u8string_view findType(const size_t u, std::array<size_t, VCapacity>& child_counts,
-            const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
-            const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
-            const std::array<size_t, VCapacity>& edge_start_idx)
-        {
-            std::u8string_view type = u8"";
-            size_t current_edge_idx = 0;
-            while(current_edge_idx<child_counts[u]){
-                size_t inner_edge = edge_start_idx[u] + current_edge_idx;
-                size_t w = std::get<1>(edges[inner_edge]);
-                const auto& w_obj = std::get<1>(vertices[w]);
-                if(type.empty() && (w_obj.key == u8"type" || std::get<2>(edges[inner_edge])==EDGE_KIND_TYPE)){
-                    type=w_obj.value;
-                    if(w_obj.obj_type==JSON_ARRAY){
-                        size_t inner_w_edge = edge_start_idx[w];
-                        size_t x = std::get<1>(edges[inner_w_edge]);
-                        const auto& x_obj = std::get<1>(vertices[x]);
-                        type=x_obj.value;
-                    }
-                }
-                current_edge_idx++;
-            }
-            return type;
-        };
+        // template<size_t VCapacity, size_t ECapacity>
+        // constexpr std::u8string_view findType(const size_t u, std::array<size_t, VCapacity>& child_counts,
+        //     const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
+        //     const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
+        //     const std::array<size_t, VCapacity>& edge_start_idx)
+        // {
+        //     std::u8string_view type = u8"";
+        //     size_t current_edge_idx = 0;
+        //     while(current_edge_idx<child_counts[u]){
+        //         size_t inner_edge = edge_start_idx[u] + current_edge_idx;
+        //         size_t w = std::get<1>(edges[inner_edge]);
+        //         const auto& w_obj = std::get<1>(vertices[w]);
+        //         if(type.empty() && (w_obj.key == u8"type" || std::get<2>(edges[inner_edge])==EDGE_KIND_TYPE)){
+        //             type=w_obj.value;
+        //             if(w_obj.obj_type==JSON_ARRAY){
+        //                 size_t inner_w_edge = edge_start_idx[w];
+        //                 size_t x = std::get<1>(edges[inner_w_edge]);
+        //                 const auto& x_obj = std::get<1>(vertices[x]);
+        //                 type=x_obj.value;
+        //             }
+        //         }
+        //         current_edge_idx++;
+        //     }
+        //     return type;
+        // };
 
-        template<size_t VCapacity, size_t ECapacity>
-        constexpr std::u8string_view find(std::u8string_view key, EDGE_KIND kind, const size_t u, std::array<size_t, VCapacity>& child_counts,
-            const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
-            const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
-            const std::array<size_t, VCapacity>& edge_start_idx, cairns::fixed_map<std::u8string_view, size_t, VCapacity>& ref_table, std::array<std::u8string_view, MaxNodes>& rule_symbol_names)
-        {
-            std::u8string_view value = u8"";
-            size_t current_edge_idx = 0;
-            while(current_edge_idx<child_counts[u]){
-                size_t inner_edge = edge_start_idx[u] + current_edge_idx;
-                size_t w = std::get<1>(edges[inner_edge]);
-                const auto& w_obj = std::get<1>(vertices[w]);
-                if(value.empty() && (w_obj.key == key || std::get<2>(edges[inner_edge])==kind)){
-                    if(size_t* r=nullptr; (r = ref_table.find(w_obj.value)) && std::get<2>(edges[inner_edge]) == EDGE_KIND_REF && false){
-                        value=std::get<1>(vertices[*r]).value;
-                        // rule_symbol_names[*r]=w_obj.value;
-                    }
-                    else
-                        value=w_obj.value;
-                    if(w_obj.obj_type==JSON_ARRAY){
-                        size_t inner_w_edge = edge_start_idx[w];
-                        size_t x = std::get<1>(edges[inner_w_edge]);
-                        const auto& x_obj = std::get<1>(vertices[x]);
-                        value=x_obj.value;
-                    }
-                }
-                current_edge_idx++;
-            }
-            return value;
-        };
+        // template<size_t VCapacity, size_t ECapacity>
+        // constexpr std::u8string_view find(std::u8string_view key, EDGE_KIND kind, const size_t u, std::array<size_t, VCapacity>& child_counts,
+        //     const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
+        //     const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
+        //     const std::array<size_t, VCapacity>& edge_start_idx, cairns::fixed_map<std::u8string_view, size_t, VCapacity>& ref_table, std::array<std::u8string_view, MaxNodes>& rule_symbol_names)
+        // {
+        //     std::u8string_view value = u8"";
+        //     size_t current_edge_idx = 0;
+        //     while(current_edge_idx<child_counts[u]){
+        //         size_t inner_edge = edge_start_idx[u] + current_edge_idx;
+        //         size_t w = std::get<1>(edges[inner_edge]);
+        //         const auto& w_obj = std::get<1>(vertices[w]);
+        //         if(value.empty() && (w_obj.key == key || std::get<2>(edges[inner_edge])==kind)){
+        //             if(size_t* r=nullptr; (r = ref_table.find(w_obj.value)) && std::get<2>(edges[inner_edge]) == EDGE_KIND_REF && false){
+        //                 value=std::get<1>(vertices[*r]).value;
+        //                 // rule_symbol_names[*r]=w_obj.value;
+        //             }
+        //             else
+        //                 value=w_obj.value;
+        //             if(w_obj.obj_type==JSON_ARRAY){
+        //                 size_t inner_w_edge = edge_start_idx[w];
+        //                 size_t x = std::get<1>(edges[inner_w_edge]);
+        //                 const auto& x_obj = std::get<1>(vertices[x]);
+        //                 value=x_obj.value;
+        //             }
+        //         }
+        //         current_edge_idx++;
+        //     }
+        //     return value;
+        // };
 
-        template<size_t VCapacity, size_t ECapacity>
-        constexpr std::u8string_view findItems(const size_t u, std::array<size_t, VCapacity>& child_counts,
-            const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
-            const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
-            const std::array<size_t, VCapacity>& edge_start_idx, cairns::fixed_map<std::u8string_view, size_t, VCapacity>& ref_table, std::array<std::u8string_view, MaxNodes>& rule_symbol_names)
-        {
-            std::u8string_view items = u8"";
-            size_t current_edge_idx = 0;
-            while(current_edge_idx<child_counts[u]){
-                size_t inner_edge = edge_start_idx[u] + current_edge_idx;
-                size_t v = std::get<1>(edges[inner_edge]);
-                const auto& v_obj = std::get<1>(vertices[v]);
-                if(std::get<2>(edges[inner_edge]) == EDGE_KIND_ITEMS){
-                    if(size_t* r=nullptr; (r = ref_table.find(v_obj.key)) && std::get<2>(edges[inner_edge]) == EDGE_KIND_REF && false){
-                        items=std::get<1>(vertices[*r]).key;
-                        // rule_symbol_names[*r]=v_obj.key;
-                    }
-                    else
-                        items=v_obj.value;
-                    break;
-                }
-                current_edge_idx++;
-            }
-            return items;
-        };
+        // template<size_t VCapacity, size_t ECapacity>
+        // constexpr std::u8string_view findItems(const size_t u, std::array<size_t, VCapacity>& child_counts,
+        //     const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
+        //     const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
+        //     const std::array<size_t, VCapacity>& edge_start_idx, cairns::fixed_map<std::u8string_view, size_t, VCapacity>& ref_table, std::array<std::u8string_view, MaxNodes>& rule_symbol_names)
+        // {
+        //     std::u8string_view items = u8"";
+        //     size_t current_edge_idx = 0;
+        //     while(current_edge_idx<child_counts[u]){
+        //         size_t inner_edge = edge_start_idx[u] + current_edge_idx;
+        //         size_t v = std::get<1>(edges[inner_edge]);
+        //         const auto& v_obj = std::get<1>(vertices[v]);
+        //         if(std::get<2>(edges[inner_edge]) == EDGE_KIND_ITEMS){
+        //             if(size_t* r=nullptr; (r = ref_table.find(v_obj.key)) && std::get<2>(edges[inner_edge]) == EDGE_KIND_REF && false){
+        //                 items=std::get<1>(vertices[*r]).key;
+        //                 // rule_symbol_names[*r]=v_obj.key;
+        //             }
+        //             else
+        //                 items=v_obj.value;
+        //             break;
+        //         }
+        //         current_edge_idx++;
+        //     }
+        //     return items;
+        // };
 
-        template<size_t VCapacity, size_t ECapacity>
-        constexpr std::u8string_view findAdditionalProperties(const size_t u, std::array<size_t, VCapacity>& child_counts,
-            const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
-            const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
-            const std::array<size_t, VCapacity>& edge_start_idx,cairns::fixed_map<std::u8string_view, size_t, VCapacity>& ref_table, std::array<std::u8string_view, MaxNodes>& rule_symbol_names)
-        {
-            std::u8string_view additionalProperties = u8"";
-            size_t current_edge_idx = 0;
-            while(current_edge_idx<child_counts[u]){
-                size_t inner_edge = edge_start_idx[u] + current_edge_idx;
-                size_t v = std::get<1>(edges[inner_edge]);
-                const auto& v_obj = std::get<1>(vertices[v]);
-                if(std::get<2>(edges[inner_edge]) == EDGE_KIND_ADDITIONAL_PROPERTIES){
-                    if(size_t* r=nullptr;(r = ref_table.find(v_obj.value)) &&  false){
-                        additionalProperties=std::get<1>(vertices[*r]).key;
-                        // rule_symbol_names[*r]=v_obj.key;
-                    }
-                    else
-                        additionalProperties=v_obj.value;
-                    break;
-                }
-                current_edge_idx++;
-            }
-            return additionalProperties;
-        };
+        // template<size_t VCapacity, size_t ECapacity>
+        // constexpr std::u8string_view findAdditionalProperties(const size_t u, std::array<size_t, VCapacity>& child_counts,
+        //     const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
+        //     const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
+        //     const std::array<size_t, VCapacity>& edge_start_idx,cairns::fixed_map<std::u8string_view, size_t, VCapacity>& ref_table, std::array<std::u8string_view, MaxNodes>& rule_symbol_names)
+        // {
+        //     std::u8string_view additionalProperties = u8"";
+        //     size_t current_edge_idx = 0;
+        //     while(current_edge_idx<child_counts[u]){
+        //         size_t inner_edge = edge_start_idx[u] + current_edge_idx;
+        //         size_t v = std::get<1>(edges[inner_edge]);
+        //         const auto& v_obj = std::get<1>(vertices[v]);
+        //         if(std::get<2>(edges[inner_edge]) == EDGE_KIND_ADDITIONAL_PROPERTIES){
+        //             if(size_t* r=nullptr;(r = ref_table.find(v_obj.value)) &&  false){
+        //                 additionalProperties=std::get<1>(vertices[*r]).key;
+        //                 // rule_symbol_names[*r]=v_obj.key;
+        //             }
+        //             else
+        //                 additionalProperties=v_obj.value;
+        //             break;
+        //         }
+        //         current_edge_idx++;
+        //     }
+        //     return additionalProperties;
+        // };
 
-        template<size_t VCapacity, size_t ECapacity>
-        constexpr void findRequiredArray(const size_t u, std::array<size_t, VCapacity>& child_counts,
-            const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
-            const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
-            const std::array<size_t, VCapacity>& edge_start_idx, cairns::fixed_stack<std::u8string_view, 128>& required_array)
-        {
-            size_t current_edge_idx = 0;
-            while(current_edge_idx<child_counts[u]){
-                size_t inner_edge = edge_start_idx[u] + current_edge_idx;
-                size_t w = std::get<1>(edges[inner_edge]);
-                const auto& w_obj = std::get<1>(vertices[w]);
-                if(std::get<2>(edges[inner_edge]) == EDGE_KIND_REQUIRED){
-                    required_array.emplace(w_obj.value);
-                }
-                current_edge_idx++;
-            }
-        };
+        // template<size_t VCapacity, size_t ECapacity>
+        // constexpr void findRequiredArray(const size_t u, std::array<size_t, VCapacity>& child_counts,
+        //     const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
+        //     const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
+        //     const std::array<size_t, VCapacity>& edge_start_idx, cairns::fixed_stack<std::u8string_view, 128>& required_array)
+        // {
+        //     size_t current_edge_idx = 0;
+        //     while(current_edge_idx<child_counts[u]){
+        //         size_t inner_edge = edge_start_idx[u] + current_edge_idx;
+        //         size_t w = std::get<1>(edges[inner_edge]);
+        //         const auto& w_obj = std::get<1>(vertices[w]);
+        //         if(std::get<2>(edges[inner_edge]) == EDGE_KIND_REQUIRED){
+        //             required_array.emplace(w_obj.value);
+        //         }
+        //         current_edge_idx++;
+        //     }
+        // };
 
-        template<size_t VCapacity, size_t ECapacity>
-        constexpr void findEnumerationArray(const size_t u, std::array<size_t, VCapacity>& child_counts,
-            const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
-            const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
-            const std::array<size_t, VCapacity>& edge_start_idx, cairns::fixed_stack<std::u8string_view, 128>& enumerated_array)
-        {
-            size_t current_edge_idx = 0;
-            while(current_edge_idx<child_counts[u]){
-                size_t inner_edge = edge_start_idx[u] + current_edge_idx;
-                size_t w = std::get<1>(edges[inner_edge]);
-                const auto& w_obj = std::get<1>(vertices[w]);
-                if(std::get<2>(edges[inner_edge]) == EDGE_KIND_ENUM){
-                    enumerated_array.emplace(w_obj.value);
-                }
-                current_edge_idx++;
-            }
-        };
+        // template<size_t VCapacity, size_t ECapacity>
+        // constexpr void findEnumerationArray(const size_t u, std::array<size_t, VCapacity>& child_counts,
+        //     const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
+        //     const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
+        //     const std::array<size_t, VCapacity>& edge_start_idx, cairns::fixed_stack<std::u8string_view, 128>& enumerated_array)
+        // {
+        //     size_t current_edge_idx = 0;
+        //     while(current_edge_idx<child_counts[u]){
+        //         size_t inner_edge = edge_start_idx[u] + current_edge_idx;
+        //         size_t w = std::get<1>(edges[inner_edge]);
+        //         const auto& w_obj = std::get<1>(vertices[w]);
+        //         if(std::get<2>(edges[inner_edge]) == EDGE_KIND_ENUM){
+        //             enumerated_array.emplace(w_obj.value);
+        //         }
+        //         current_edge_idx++;
+        //     }
+        // };
 
-        template<size_t VCapacity, size_t ECapacity>
-        constexpr void findPrefixItemsArray(const size_t u, std::array<size_t, VCapacity>& child_counts,
-            const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
-            const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
-            const std::array<size_t, VCapacity>& edge_start_idx, cairns::fixed_stack<std::u8string_view, 128>& prefix_items_array)
-        {
-            size_t current_edge_idx = 0;
-            while(current_edge_idx<child_counts[u]){
-                size_t inner_edge = edge_start_idx[u] + current_edge_idx;
-                size_t v = std::get<1>(edges[inner_edge]);
-                const auto& v_obj = std::get<1>(vertices[v]);
-                if(std::get<2>(edges[inner_edge]) == EDGE_KIND_PREFIX_ITEMS){
-                    size_t current_edge_v_idx = 0;
-                    while(current_edge_v_idx<child_counts[v]){
-                        size_t inner_v_edge = edge_start_idx[v] + current_edge_v_idx;
-                        size_t v = std::get<1>(edges[inner_v_edge]);
-                        const auto& w_obj = std::get<1>(vertices[v]);
-                        prefix_items_array.emplace(w_obj.value);
-                        current_edge_v_idx++;
-                    }
-                }
-                current_edge_idx++;
-            }
-        };
+        // template<size_t VCapacity, size_t ECapacity>
+        // constexpr void findPrefixItemsArray(const size_t u, std::array<size_t, VCapacity>& child_counts,
+        //     const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
+        //     const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
+        //     const std::array<size_t, VCapacity>& edge_start_idx, cairns::fixed_stack<std::u8string_view, 128>& prefix_items_array)
+        // {
+        //     size_t current_edge_idx = 0;
+        //     while(current_edge_idx<child_counts[u]){
+        //         size_t inner_edge = edge_start_idx[u] + current_edge_idx;
+        //         size_t v = std::get<1>(edges[inner_edge]);
+        //         const auto& v_obj = std::get<1>(vertices[v]);
+        //         if(std::get<2>(edges[inner_edge]) == EDGE_KIND_PREFIX_ITEMS){
+        //             size_t current_edge_v_idx = 0;
+        //             while(current_edge_v_idx<child_counts[v]){
+        //                 size_t inner_v_edge = edge_start_idx[v] + current_edge_v_idx;
+        //                 size_t v = std::get<1>(edges[inner_v_edge]);
+        //                 const auto& w_obj = std::get<1>(vertices[v]);
+        //                 prefix_items_array.emplace(w_obj.value);
+        //                 current_edge_v_idx++;
+        //             }
+        //         }
+        //         current_edge_idx++;
+        //     }
+        // };
 
         template<size_t VCapacity>
         constexpr size_t resolve_ref_pointer(
