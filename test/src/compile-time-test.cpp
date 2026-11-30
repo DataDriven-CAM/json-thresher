@@ -334,7 +334,7 @@ TEST_CASE("test fixed array / tuple"){
     sylvanmats::metaphrase::GBackusNaurFormation<sample_schema.size()> gBackusNaurFormation{};
     static constexpr auto gbnf=gBackusNaurFormation(sample_schema);
     constexpr std::string_view gbnfView=gbnf.view();
-    std::cout<<"prefixItems " << gbnfView<<std::endl;
+    std::cout<<"prefixItems\n" << gbnfView<<std::endl;
     CHECK_FALSE(gbnfView.empty());
     CHECK_LT(gbnfView.size(), sizeof(gbnf.data));
     CHECK_EQ(gbnfView.find('\0'), std::string_view::npos);
@@ -343,8 +343,10 @@ TEST_CASE("test fixed array / tuple"){
     CHECK_NE(gbnfView.find("point_2d"), std::string_view::npos);
     CHECK_NE(gbnfView.find("number"), std::string_view::npos);
     target_test_environment();
-    CHECK(validate_gbnf(gbnfView, R"({"point_2d": [[0.0, 0.0], [1.0, 1.0]]})"));
-  }
+    CHECK(validate_gbnf(gbnfView, R"({"point_2d": [10.5, 20.0]})"));
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({"point_2d": [10.5]})"));
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({"point_2d": [10.5, 20.0, 30.0]})"));
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({"point_2d": [[0.0, 0.0], [1.0, 1.0]]})"));  }
   catch(std::out_of_range& e){
     std::cout << "out of range "<<e.what()<<std::endl;
   }
@@ -381,7 +383,7 @@ TEST_CASE("test optional fields"){
     target_test_environment();
     CHECK(validate_gbnf(gbnfView, R"({"name": "Alice", "age": 100})"));
     CHECK(validate_gbnf(gbnfView, R"({"name": "Alice"})"));
-    FAIL_CHECK(validate_gbnf(gbnfView, R"({"age": 100})"));
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({"age": 100})"));
     }
   catch(std::out_of_range& e){
     std::cout << "out of range "<<e.what()<<std::endl;

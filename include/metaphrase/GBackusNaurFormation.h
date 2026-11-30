@@ -125,7 +125,9 @@ namespace sylvanmats::metaphrase{
         JSON_BOOLEAN,
         PAIR_VALUE,
         JSON_NULL,
-        JSON_OBJECT_END
+        GBNF_PROPERTY_SLICE,
+        GBNF_PATTERN_KEY,
+        GBNF_ITEM_BLOCK
     };
 
     enum SCHEMA_TYPE : uint8_t {
@@ -244,12 +246,12 @@ namespace sylvanmats::metaphrase{
         std::u8string_view value{};
         [[=cairns::skip_print{}]] size_t depth=0;
         [[=cairns::skip_print{}]] source_location object_source_location;
-        [[=cairns::skip_print{}]] EDGE_KIND edge_kind=EDGE_KIND_AST;
         
         // --- Direct GBNF Grammar Properties ---
         bool is_ref=false;
         [[=cairns::print_label{"req"}]] bool is_required = false;               // Marked true when named in parent's "required" array
         [[=cairns::print_bool_when{false}, =cairns::print_label{"closed"}]] bool additional_properties = true;      // Set false by "additionalProperties": false
+        bool additional_items = true;
         [[=cairns::print_label{"type"}, =cairns::bitmask_enum{}]] SCHEMA_TYPE type_mask = SCHEMA_TYPE::SCHEMA_TYPE_ANY;
         size_t min_items = 0;                   // Array lower bound ("minItems")
         size_t max_items = std::numeric_limits<size_t>::max(); // Array upper bound ("maxItems")
@@ -257,13 +259,8 @@ namespace sylvanmats::metaphrase{
         size_t max_length = std::numeric_limits<size_t>::max(); // String upper bound ("maxLength")
         std::u8string_view pattern{};           // Regex constraint ("pattern" or "format")
         std::u8string_view format{};
-    };
-
-    struct RawEdge {
-         size_t source;
-         size_t destination;
-         EDGE_KIND edge_kind=EDGE_KIND_AST;
-         SCHEMA_CONTEXT context=SCHEMA_CONTEXT::MODE_SCHEMA;
+        std::u8string_view const_value{};
+        [[=cairns::skip_print{}]] size_t rule_id = 0; // Target vertex ID used in `property-slice-<rule_id>` / `pattern-key-<rule_id>`
     };
 
     // Helper to keep track of traversal state without recursion
@@ -292,6 +289,12 @@ struct pending_required_entry {
     std::u8string_view key{};
 };
 
+struct array_emit_state {
+    size_t item_start = 0;
+    size_t prefix_count = 0;
+    bool has_items_child = false;
+};
+
 template <size_t AccumulatorSize, size_t MaxDepth = 64>
 struct gbnf_emitter {
     cairns::fixed_string<AccumulatorSize> out{};
@@ -303,13 +306,21 @@ struct gbnf_emitter {
     };
 
     cairns::fixed_stack<object_emit_state, MaxDepth> obj_stack{};
-    cairns::fixed_stack<size_t, MaxDepth> array_item_start_stack{};
+    cairns::fixed_stack<array_emit_state, MaxDepth> array_stack{};
+    cairns::fixed_stack<size_t, MaxDepth> combinator_stack{};
     cairns::fixed_stack<EDGE_KIND, MaxDepth> edge_stack{};
 
     EDGE_KIND incoming_edge = EDGE_KIND::EDGE_KIND_NONE;
 
     constexpr void emit_string_constraint(const jobject& obj) noexcept {
-        if (!obj.pattern.empty()) {
+        if (!obj.const_value.empty()) {
+            out += "\"\\\"";
+            out += obj.const_value;
+            out += "\\\"\"";
+        } else if (!obj.pattern.empty()) {
+            append_regex_as_quoted_gbnf(out, obj.pattern);
+        }
+        else if (!obj.pattern.empty()) {
             append_regex_as_quoted_gbnf(out, obj.pattern);
         } else if (!obj.format.empty()) {
             out += resolve_string_rule(obj.format);
@@ -377,25 +388,39 @@ struct gbnf_emitter {
             return;
         }
 
+
         // Treat children of a "properties" wrapper vertex as direct object properties
         const bool is_property = (incoming_edge == EDGE_KIND::EDGE_KIND_PROPERTIES);
         edge_stack.push(incoming_edge);
 
+        if ((incoming_edge == EDGE_KIND::EDGE_KIND_ONEOF || incoming_edge == EDGE_KIND::EDGE_KIND_ANYOF) &&
+            !combinator_stack.empty()) {
+            size_t& branch_idx = combinator_stack.back();
+            out += (branch_idx == 0) ? "( " : " | ";
+            ++branch_idx;
+        }
+
+        if (combinator_stack.size() < MaxDepth) {
+            combinator_stack.push(0);
+        }
+
         // 1. Top-level GBNF production header (direct child of silent #0 ROOT)
         if (obj.parent_id == 0) {
-
-            if(obj.obj_type==JSON_META_ROOT){
-                out += std::u8string_view(u8"meta");
+            if (obj.obj_type == GBNF_PATTERN_KEY) {
+                out += "pattern-key-";
+                out.append_uint(obj.rule_id);
+                out += " ::= ";
+                append_regex_as_quoted_gbnf(out, obj.key);
+                out += " ws \":\" ws ";
             }
-            else
-                out += obj.key.empty() ? std::u8string_view(u8"root") : obj.key;
-            // if (incoming_edge == EDGE_KIND::EDGE_KIND_DEFINITIONS) {
-            //     // Named $defs production (e.g., SimpleUser ::= ...)
-            //     out += obj.key;
-            // } else {
-            //     out += "root";
-            // }
-            out += " ::= ";
+            else{
+                if(obj.obj_type==JSON_META_ROOT){
+                    out += std::u8string_view(u8"meta");
+                }
+                else
+                    out += obj.key.empty() ? std::u8string_view(u8"root") : obj.key;
+                out += " ::= ";
+            }
         }
 
         // 2. Object property key & separator
@@ -411,6 +436,17 @@ struct gbnf_emitter {
             out += obj.key;
             out += "\\\"\" ws \":\" ws ";
             st.prop_count++;
+        }
+
+        if (incoming_edge == EDGE_KIND::EDGE_KIND_PREFIX_ITEMS && !array_stack.empty()) {
+            if (array_stack.back().prefix_count > 0) {
+                out += " \",\" ws ";
+            }
+            array_stack.back().prefix_count++;
+        }
+
+        if (incoming_edge == EDGE_KIND::EDGE_KIND_ITEMS && !array_stack.empty()) {
+            array_stack.back().has_items_child = true;
         }
 
         // 3. $ref edge emits target rule name directly
@@ -429,8 +465,11 @@ struct gbnf_emitter {
                 obj_stack.emplace(0, false);
             }
         } else if (has_type(obj.type_mask, SCHEMA_TYPE_ARRAY)) {
-            out += "\"[\" ws ( ";
-            array_item_start_stack.push(out.size());
+            out += "\"[\" ws ";
+            if (obj.additional_items) {
+                out += "( ";
+            }
+            array_stack.emplace(out.size(), size_t{0}, false);
         } else if (obj.type_mask != SCHEMA_TYPE_ANY || child_count == 0) {
             emit_primitive_type(obj);
         }
@@ -438,10 +477,26 @@ struct gbnf_emitter {
 
     template <typename EdgeTuple>
     constexpr cairns::dfs_control on_edge(
-        size_t /*u*/, size_t /*v*/, const EdgeTuple& e_data,
+        size_t u, size_t v, const EdgeTuple& e_data,
         size_t /*edge_idx*/, size_t /*total_edges*/
     ) noexcept {
         incoming_edge = std::get<2>(e_data);
+        if(std::get<2>(e_data) == EDGE_KIND_PATTERN_PROPERTIES){
+            if (!obj_stack.empty() && obj_stack.back().prop_count > 0) {
+                out += "( \",\" ws ";
+            } else {
+                out += "( ";
+            }
+            out += "pattern-key-";
+            out.append_uint(v);
+            out += " ( \",\" ws pattern-key-";
+            out.append_uint(v);
+            out += " )* )?";
+            if (!obj_stack.empty()) {
+                obj_stack.back().prop_count++;
+            }
+            return cairns::dfs_control::prune_branch;
+        }
         return cairns::dfs_control::continue_dfs;
     }
 
@@ -456,6 +511,15 @@ struct gbnf_emitter {
             edge_stack.pop();
         }
 
+        if (!combinator_stack.empty()) {
+            size_t branches = combinator_stack.back();
+            combinator_stack.pop();
+            if (branches > 0) {
+                out += " )";
+            }
+        }
+
+        if(entered_via == EDGE_KIND_PATTERN_PROPERTIES)return;
         // Close object or array container
         if (has_type(obj.type_mask, SCHEMA_TYPE_OBJECT)) {
             if (!(child_count == 0 && obj.additional_properties)) {
@@ -465,18 +529,18 @@ struct gbnf_emitter {
                 out += " ws \"}\"";
             }
         } else if (has_type(obj.type_mask, SCHEMA_TYPE_ARRAY)) {
-            size_t item_start = out.size();
-            if (!array_item_start_stack.empty()) {
-                item_start = array_item_start_stack.back();
-                array_item_start_stack.pop();
+            array_emit_state st{};
+            if (!array_stack.empty()) {
+                st = array_stack.back();
+                array_stack.pop();
             }
 
-            if (child_count == 0 || item_start >= out.size()) {
-                // Unconstrained array ("type": "array" with no "items")
+            if (st.prefix_count > 0 && !obj.additional_items) {
+                out += " ws \"]\"";
+            } else if (child_count == 0 || st.item_start >= out.size()) {
                 out += "value ( \",\" ws value )* )? ws \"]\"";
             } else {
-                // Capture the exact GBNF text emitted by the ITEMS child
-                std::string_view item_rule = out.view().substr(item_start, out.size() - item_start);
+                std::string_view item_rule = out.view().substr(st.item_start, out.size() - st.item_start);
                 out += " ( \",\" ws ";
                 out += item_rule;
                 out += " )* )? ws \"]\"";
@@ -515,11 +579,8 @@ struct gbnf_emitter {
             cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, MaxNodes*2> edges;
             cairns::fixed_stack<object_scope_frame, 64> parentStack;
             cairns::fixed_stack<pending_required_entry, 64> pendingRequired;
-            cairns::fixed_stack<RawEdge, MaxNodes*2> raw_edges;
 
             cairns::fixed_map<std::u8string_view, size_t, MaxNodes> ref_table;
-            std::array<size_t, MaxNodes> child_counts{};
-            child_counts.fill(0);
 
             size_t cursor = 0;
             size_t keyStart=0;
@@ -546,8 +607,7 @@ struct gbnf_emitter {
                     if(!is_schema_keyword(current_key))
                         vertices.emplace(idx1, jobject{.obj_type=JSON_NULL, .id=idx1, .parent_id=parentStack.back().vertex_id, .key=jsonBuffer.substr(keyStart, keyEnd - keyStart), .value=jsonBuffer.substr(cursor, 1), .depth=parentStack.size()});
                     if(vertices.size()>1 && edge_kind==EDGE_KIND_AST){
-                        raw_edges.push(RawEdge{std::get<1>(vertices.back()).parent_id, idx1, EDGE_KIND_AST});
-                        child_counts[std::get<1>(vertices.back()).parent_id]++;
+                        edges.emplace(std::get<1>(vertices.back()).parent_id, idx1, EDGE_KIND_AST, MODE_SCHEMA);
                     }
                     hitColon=false;
                     hitComma=false;
@@ -565,8 +625,7 @@ struct gbnf_emitter {
                     if(schemaContext==MODE_DATAKEY || !is_schema_keyword(current_key)){
                         vertices.emplace(idx1, jobject{.obj_type=JSON_BOOLEAN, .id=idx1, .parent_id=parent_id, .key=jsonBuffer.substr(keyStart, keyEnd - keyStart), .value=jsonBuffer.substr(cursor, 4), .depth=parentStack.size()});
                         if(vertices.size()>1){
-                            raw_edges.push(RawEdge{parent_id, idx1});
-                            child_counts[parent_id]++;
+                            edges.emplace(parent_id, idx1, EDGE_KIND_AST, MODE_SCHEMA);
                         }
                     }
                     hitColon=false;
@@ -585,11 +644,13 @@ struct gbnf_emitter {
                     if(edge_kind==EDGE_KIND_ADDITIONAL_PROPERTIES){
                         std::get<1>(vertices[parent_id]).additional_properties=false;
                     }
-                    else if(schemaContext==MODE_DATAKEY || std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind==EDGE_KIND_ADDITIONAL_PROPERTIES || !is_schema_keyword(current_key)){
+                    else if(edge_kind==EDGE_KIND_ITEMS){
+                        std::get<1>(vertices[parent_id]).additional_items=false;
+                    }
+                    else if(schemaContext==MODE_DATAKEY || !is_schema_keyword(current_key)){
                         vertices.emplace(idx1, jobject{.obj_type=JSON_BOOLEAN, .id=idx1, .parent_id=parent_id, .key=jsonBuffer.substr(keyStart, keyEnd - keyStart), .value=jsonBuffer.substr(cursor, 5), .depth=parentStack.size()});
                         if(vertices.size()>1){
-                            raw_edges.push(RawEdge{parent_id, idx1, std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind, schemaContext});
-                            child_counts[parent_id]++;
+                            edges.emplace(parent_id, idx1, parentStack.back().edge_kind, schemaContext);
                         }
                     }
                     // else if(edge_kind==EDGE_KIND_DEFINITIONS)ref_table.insert(std::get<1>(vertices[parentStack.back().vertex_id]).value, idx1);
@@ -607,46 +668,62 @@ struct gbnf_emitter {
                         current_key=u8"root";
                     }
                     EDGE_KIND edge_kind=getEdgeKind(std::get<1>(vertices[parentStack.back().vertex_id]).key);
-                    if(std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind==EDGE_KIND_PROPERTIES || std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind==EDGE_KIND_REF || std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind==EDGE_KIND_ITEMS)
-                        edge_kind=std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind;
-                    while(std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind==EDGE_KIND_DEFINITIONS && parentStack.size()>1)parentStack.pop();
+                    if(parentStack.back().edge_kind==EDGE_KIND_PROPERTIES || parentStack.back().edge_kind==EDGE_KIND_PATTERN_PROPERTIES || parentStack.back().edge_kind==EDGE_KIND_REF || parentStack.back().edge_kind==EDGE_KIND_ITEMS || parentStack.back().edge_kind==EDGE_KIND_PREFIX_ITEMS
+                            || parentStack.back().edge_kind==EDGE_KIND_ONEOF|| parentStack.back().edge_kind==EDGE_KIND_ANYOF)
+                        edge_kind=parentStack.back().edge_kind;
+                    if (edge_kind == EDGE_KIND_AST) {
+                        edge_kind = getEdgeKind(current_key);
+                    }
+                    while(parentStack.back().edge_kind==EDGE_KIND_DEFINITIONS && parentStack.size()>1)parentStack.pop();
                     size_t parent_id=parentStack.back().vertex_id;
-                    SCHEMA_CONTEXT schemaContext=(edge_kind==EDGE_KIND_PROPERTIES) ? MODE_DATAKEY : MODE_SCHEMA;
-                    // if(schemaContext==MODE_DATAKEY)edge_kind=EDGE_KIND_PROPERTIES;
-                    if(is_schema_object(current_key) && (schemaContext==MODE_DATAKEY || std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind==EDGE_KIND_ITEMS || !is_schema_keyword(current_key))){
-                        vertices.emplace(idx1, jobject{.obj_type=JSON_OBJECT, .context=schemaContext, .id=idx1, .parent_id=parent_id, .key=current_key, .value=jsonBuffer.substr(cursor, 1), .depth=parentStack.size()});
-                        if(vertices.size()>1){
-                            raw_edges.push(RawEdge{parent_id, idx1, edge_kind, schemaContext});
-                            child_counts[parent_id]++;
-                            if(edge_kind==EDGE_KIND_DEFINITIONS || firstObject){
-                                ref_table.insert(std::get<1>(vertices.back()).key, idx1);
-                                rule_symbol_names[idx1]=std::get<1>(vertices.back()).key;
+                    SCHEMA_CONTEXT schemaContext=(edge_kind == EDGE_KIND_PATTERN_PROPERTIES) ? MODE_REGEXKEY : (edge_kind==EDGE_KIND_PROPERTIES) ? MODE_DATAKEY : MODE_SCHEMA;
+                    const bool is_literal_key_mode = (schemaContext == MODE_DATAKEY || schemaContext == MODE_REGEXKEY);
+                    const bool creates_vertex = is_schema_object(current_key) &&
+                        (is_literal_key_mode ||
+                        parentStack.back().edge_kind == EDGE_KIND_ITEMS ||
+                        parentStack.back().edge_kind == EDGE_KIND_PREFIX_ITEMS ||
+                        parentStack.back().edge_kind == EDGE_KIND_ONEOF ||
+                        parentStack.back().edge_kind == EDGE_KIND_ANYOF ||
+                        !is_schema_keyword(current_key));
+
+                    if (creates_vertex) {
+                        vertices.emplace(idx1, jobject{.obj_type = JSON_OBJECT, .context = schemaContext, .id = idx1, .parent_id = parent_id, .key = current_key, .value = jsonBuffer.substr(cursor, 1), .depth = parentStack.size()});
+                        if (idx1 > 0) {
+                            edges.emplace(parent_id, idx1, edge_kind, schemaContext);
+                            if (edge_kind == EDGE_KIND_DEFINITIONS || firstObject) {
+                                ref_table.insert(current_key, idx1);
+                                rule_symbol_names[idx1] = current_key;
                             }
                         }
+                        parentStack.emplace(idx1, parentStack.size(), EDGE_KIND_AST, MODE_SCHEMA, true);
+                    } else {
+                        parentStack.emplace(parentStack.back().vertex_id, parentStack.back().depth, edge_kind, schemaContext, false);
                     }
                     keyStart = 0;
                     keyEnd = 0;
-                    if(schemaContext==MODE_DATAKEY || std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind==EDGE_KIND_ITEMS || !is_schema_keyword(current_key))
-                        parentStack.emplace(std::get<1>(vertices.back()).id, parentStack.size(), edge_kind, schemaContext, is_schema_object(current_key));
-                    else{
-                        parentStack.back().edge_kind=parentStack.back().edge_kind;
-                        parentStack.emplace(parentStack.back().vertex_id, parentStack.back().depth, parentStack.back().edge_kind, parentStack.back().context, parentStack.back().is_schema_object);
-                    }
                     hitColon=false;
                     hitComma=false;
                     firstObject=false;
                 }
-                else if(jsonBuffer[cursor]=='}'){
-                    if(!pendingRequired.empty()){
-                        for(size_t vid=0;vid<vertices.size();vid++){
-                            if(parentStack.back().vertex_id==std::get<1>(vertices[vid]).parent_id){
-                                std::get<1>(vertices[vid]).is_required=pendingRequired.anyOf([&](const auto& req) {
+                else if (jsonBuffer[cursor] == '}') {
+                    if (!pendingRequired.empty()) {
+                        for (size_t vid = 0; vid < vertices.size(); vid++) {
+                            if (parentStack.back().vertex_id == std::get<1>(vertices[vid]).parent_id) {
+                                std::get<1>(vertices[vid]).is_required = pendingRequired.anyOf([&](const auto& req) {
                                     return req.owner_vertex_id == parentStack.back().vertex_id && req.key == std::get<1>(vertices[vid]).key;
                                 });
                             }
                         }
-                        // pendingRequired.clear();
+                        while (!pendingRequired.empty() && pendingRequired.back().owner_vertex_id == parentStack.back().vertex_id) {
+                            pendingRequired.pop();
+                        }
                     }
+
+                    // Reset staged edge_kind on the owning vertex when closing a container scope
+                    if (!parentStack.empty()) {
+                        parentStack.back().edge_kind = EDGE_KIND_AST;
+                    }
+
                     parentStack.pop();
                 }
                 else if(jsonBuffer[cursor]=='['){
@@ -660,14 +737,13 @@ struct gbnf_emitter {
                     /*if(schemaContext==MODE_DATAKEY || edge_kind==EDGE_KIND_PROPERTIES || edge_kind==EDGE_KIND_REQUIRED || !is_schema_keyword(current_key)){
                         vertices.emplace(idx1, jobject{.obj_type=JSON_ARRAY, .id=idx1, .parent_id=parent_id, .key=current_key, .value=jsonBuffer.substr(cursor, 1), .depth=parentStack.size()});
                         if(vertices.size()>1){
-                            raw_edges.push(RawEdge{parent_id, idx1, std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind, schemaContext});
-                            child_counts[parent_id]++;
+                            edges.push(parent_id, idx1, parentStack.back().edge_kind, schemaContext);
                         }
                     }
-                    else*/ //std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind=edge_kind;
+                    else*/ parentStack.back().edge_kind=edge_kind;
                     keyStart = 0;
                     keyEnd = 0;
-                    if(schemaContext==MODE_DATAKEY || !is_schema_keyword(current_key))
+                    if(schemaContext==MODE_DATAKEY || edge_kind == EDGE_KIND_PREFIX_ITEMS || !is_schema_keyword(current_key))
                         parentStack.emplace(std::get<1>(vertices.back()).id, parentStack.size(), edge_kind, schemaContext, is_schema_object(current_key));
                     else
                         parentStack.emplace(parentStack.back().vertex_id, parentStack.back().depth, parentStack.back().edge_kind, parentStack.back().context, parentStack.back().is_schema_object);
@@ -693,10 +769,9 @@ struct gbnf_emitter {
                             if(jsonBuffer.substr(startOffset, cursor - startOffset).starts_with(u8"#/definitions/"))startOffset+=14;
                             else if(jsonBuffer.substr(startOffset, cursor - startOffset).starts_with(u8"#/$defs/"))startOffset+=8;
                         }
-                        // else if(std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind==EDGE_KIND_REQUIRED){
-                        //     size_t owner_id = parentStack[parentStack.size()-1].vertex_id;
-                        //     pendingRequired.emplace(owner_id, jsonBuffer.substr(startOffset, cursor - startOffset));
-                        // }
+                        else if (edge_kind == EDGE_KIND_REQUIRED) {
+                            pendingRequired.emplace(parentStack.back().vertex_id, jsonBuffer.substr(startOffset, cursor - startOffset));
+                        }
                         else if(edge_kind==EDGE_KIND_FORMAT){
                             std::get<1>(vertices[parentStack.back().vertex_id]).format=jsonBuffer.substr(startOffset, cursor - startOffset);
                         }
@@ -706,35 +781,44 @@ struct gbnf_emitter {
                         // else if(edge_kind==EDGE_KIND_ITEMS){
                         //     std::get<1>(vertices[parentStack.back().vertex_id]).type_mask|=parse_schema_type_token(jsonBuffer.substr(startOffset, cursor - startOffset));
                         // }
-                        else if(schemaContext==MODE_DATAKEY || edge_kind==EDGE_KIND_TYPE || edge_kind==EDGE_KIND_ITEMS || std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind==EDGE_KIND_PROPERTIES || std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind==EDGE_KIND_REF || !is_schema_keyword(current_key)){
+                        else if(schemaContext==MODE_DATAKEY || edge_kind==EDGE_KIND_TYPE || edge_kind==EDGE_KIND_ITEMS || parentStack.back().edge_kind==EDGE_KIND_PROPERTIES || parentStack.back().edge_kind==EDGE_KIND_PATTERN_PROPERTIES || parentStack.back().edge_kind==EDGE_KIND_REF || !is_schema_keyword(current_key)){
                             vertices.emplace(idx1, jobject{.obj_type=JSON_STRING, .id=idx1, .parent_id=parent_id, .key=jsonBuffer.substr(keyStart, keyEnd - keyStart), .value=jsonBuffer.substr(startOffset, cursor - startOffset), .depth=parentStack.size()});
-                            raw_edges.push(RawEdge{parent_id, idx1, edge_kind, schemaContext});
-                            child_counts[parent_id]++;
+                            edges.emplace(parent_id, idx1, edge_kind, schemaContext);
                         }
-                        else std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind=edge_kind;
+                        else parentStack.back().edge_kind=edge_kind;
                         keyStart = 0;
                         keyEnd = 0;
                     }
                     else if(!hitColon){
-                        keyStart=startOffset;
-                        keyEnd=cursor;
-                        std::u8string_view current_key = (keyEnd > keyStart) ? jsonBuffer.substr(keyStart, keyEnd - keyStart) : u8"";
-                        size_t parent_id=parentStack.empty() ? 0 : parentStack.back().vertex_id;
-                        SCHEMA_CONTEXT schemaContext=(!parentStack.empty() && current_key==u8"properties") ? MODE_DATAKEY : MODE_SCHEMA;
-                        EDGE_KIND edge_kind=getEdgeKind(current_key);
-                        if(schemaContext!=MODE_DATAKEY && edge_kind==EDGE_KIND_REQUIRED){
-                            // size_t owner_id = parentStack.back().vertex_id;
-                            // pendingRequired.emplace(owner_id, current_key);
-                            std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind=edge_kind;
+                        if (!parentStack.empty() && parentStack.back().edge_kind == EDGE_KIND_REQUIRED) {
+                            pendingRequired.emplace(
+                                parentStack.back().vertex_id,
+                                jsonBuffer.substr(startOffset, cursor - startOffset)
+                            );
+                            keyStart = 0;
+                            keyEnd = 0;
+                        } else {
+                            keyStart=startOffset;
+                            keyEnd=cursor;
+                            std::u8string_view current_key = (keyEnd > keyStart) ? jsonBuffer.substr(keyStart, keyEnd - keyStart) : u8"";
+                            size_t parent_id=parentStack.empty() ? 0 : parentStack.back().vertex_id;
+                            SCHEMA_CONTEXT schemaContext=(current_key==u8"patternProperties") ? MODE_REGEXKEY : (!parentStack.empty() && current_key==u8"properties") ? MODE_DATAKEY : MODE_SCHEMA;
+                            const bool is_literal_key_mode = (schemaContext == MODE_DATAKEY || schemaContext == MODE_REGEXKEY);
+                            EDGE_KIND edge_kind=getEdgeKind(current_key);
+                            if(!is_literal_key_mode && edge_kind==EDGE_KIND_REQUIRED){
+                                // size_t owner_id = parentStack.back().vertex_id;
+                                // pendingRequired.emplace(owner_id, current_key);
+                                parentStack.back().edge_kind=edge_kind;
+                            }
+                            else if(!is_literal_key_mode && edge_kind==EDGE_KIND_ITEMS){
+                                parentStack.back().edge_kind=edge_kind;
+                            }
+                            else if(is_literal_key_mode && (edge_kind==EDGE_KIND_PROPERTIES || edge_kind==EDGE_KIND_PATTERN_PROPERTIES)){
+                                parentStack.back().edge_kind=edge_kind;
+                            }
+                            else if(!is_literal_key_mode && is_schema_keyword(current_key))
+                                parentStack.back().edge_kind=edge_kind;
                         }
-                        else if(schemaContext!=MODE_DATAKEY && edge_kind==EDGE_KIND_ITEMS){
-                            std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind=edge_kind;
-                        }
-                        else if(schemaContext==MODE_DATAKEY && edge_kind==EDGE_KIND_PROPERTIES){
-                            std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind=edge_kind;
-                        }
-                        else if(schemaContext!=MODE_DATAKEY && is_schema_keyword(current_key))
-                            std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind=edge_kind;
                     }
                     else{
                         size_t idx1 = vertices.size();
@@ -743,15 +827,12 @@ struct gbnf_emitter {
                         }
                         EDGE_KIND edge_kind=getEdgeKind(current_key);
                         size_t parent_id=parentStack.empty() ? 0 : parentStack.back().vertex_id;
-                        SCHEMA_CONTEXT schemaContext=(!parentStack.empty() && current_key==u8"properties") ? MODE_DATAKEY : MODE_SCHEMA;
+                        SCHEMA_CONTEXT schemaContext=(current_key==u8"patternProperties") ? MODE_REGEXKEY : (!parentStack.empty() && current_key==u8"properties") ? MODE_DATAKEY : MODE_SCHEMA;
+                        const bool is_literal_key_mode = (schemaContext == MODE_DATAKEY || schemaContext == MODE_REGEXKEY);
                         if (edge_kind!=EDGE_KIND_PROPERTIES && (current_key == u8"$schema" || current_key == u8"$id" || current_key == u8"$comment" || current_key == u8"title" || current_key == u8"description"
                               || current_key == u8"tsType" || current_key == u8"examples" || current_key == u8"vocabulary")) {
                             cursor++;
                             if (current_key == u8"examples" || current_key == u8"default") {
-                                // gbnfAcc.append(u8"# Skip keyword branch: ");
-                                // gbnfAcc.append(current_key);
-                                // gbnfAcc.append(u8" ");
-                                // gbnfAcc.append_int(cursor);
                                 // 1. Skip past the colon and any leading formatting whitespace
                                 while (cursor < jsonBuffer.size() && 
                                     (jsonBuffer[cursor] == ':' || jsonBuffer[cursor] == ' ' || 
@@ -828,33 +909,40 @@ struct gbnf_emitter {
                             else if(jsonBuffer.substr(startOffset, cursor - startOffset).starts_with(u8"#/$defs/"))startOffset+=8;
                             std::get<1>(vertices[parentStack.back().vertex_id]).value=jsonBuffer.substr(startOffset, cursor - startOffset);
                             std::get<1>(vertices[parentStack.back().vertex_id]).is_ref=true;
-                            std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind=edge_kind;
-                            // vertices.emplace(idx1, jobject{.obj_type=JSON_STRING, .context=schemaContext, .id=idx1, .parent_id=parent_id, .key=jsonBuffer.substr(startOffset, cursor - startOffset), .value=jsonBuffer.substr(startOffset, cursor - startOffset), .depth=parentStack.size()});
-                            // raw_edges.push(RawEdge{parent_id, idx1, edge_kind, schemaContext});
-                            // child_counts[parent_id]++;
+                            parentStack.back().edge_kind=edge_kind;
                         }
                         else if(edge_kind==EDGE_KIND_REQUIRED){
                             size_t owner_id = parentStack.back().vertex_id;
                             pendingRequired.emplace(owner_id, jsonBuffer.substr(startOffset, cursor - startOffset));
                         }
                         else if(edge_kind==EDGE_KIND_ITEMS){
-                            std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind=edge_kind;
+                            parentStack.back().edge_kind=edge_kind;
                             std::get<1>(vertices[parentStack.back().vertex_id]).value=jsonBuffer.substr(startOffset, cursor - startOffset);
                         }
                         else if(edge_kind==EDGE_KIND_TYPE){
-                            std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind=edge_kind;
+                            parentStack.back().edge_kind=edge_kind;
                             std::get<1>(vertices[parentStack.back().vertex_id]).type_mask|=parse_schema_type_token(jsonBuffer.substr(startOffset, cursor - startOffset));
                         }
                         else if(edge_kind==EDGE_KIND_FORMAT){
-                            std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind=edge_kind;
+                            parentStack.back().edge_kind=edge_kind;
                             std::get<1>(vertices[parentStack.back().vertex_id]).format=jsonBuffer.substr(startOffset, cursor - startOffset);
                         }
-                        else if(schemaContext==MODE_DATAKEY || edge_kind==EDGE_KIND_PROPERTIES || edge_kind==EDGE_KIND_REF || edge_kind==EDGE_KIND_TYPE || !is_schema_keyword(current_key)){
-                            vertices.emplace(idx1, jobject{.obj_type=JSON_STRING, .context=schemaContext, .id=idx1, .parent_id=parent_id, .key=current_key, .value=jsonBuffer.substr(startOffset, cursor - startOffset), .depth=parentStack.size()});
-                            raw_edges.push(RawEdge{parent_id, idx1, edge_kind, schemaContext});
-                            child_counts[parent_id]++;
+                        else if (edge_kind == EDGE_KIND_PATTERN) {
+                            auto& target_obj = std::get<1>(vertices[parentStack.back().vertex_id]);
+                            parentStack.back().edge_kind = edge_kind;
+                            target_obj.pattern = jsonBuffer.substr(startOffset, cursor - startOffset);
+                            target_obj.type_mask |= SCHEMA_TYPE_STRING;
                         }
-                        // else std::get<1>(vertices[parentStack.back().vertex_id]).edge_kind=edge_kind;
+                        else if (edge_kind == EDGE_KIND_CONST) {
+                            parentStack.back().edge_kind=edge_kind;
+                            std::get<1>(vertices[parentStack.back().vertex_id]).const_value = jsonBuffer.substr(startOffset, cursor - startOffset);
+                        }
+                        else if(is_literal_key_mode || edge_kind==EDGE_KIND_PROPERTIES || edge_kind==EDGE_KIND_PATTERN_PROPERTIES || edge_kind==EDGE_KIND_REF || edge_kind==EDGE_KIND_TYPE || !is_schema_keyword(current_key)){
+                            vertices.emplace(idx1, jobject{.obj_type=JSON_STRING, .context=schemaContext, .id=idx1, .parent_id=parent_id, .key=current_key, .value=jsonBuffer.substr(startOffset, cursor - startOffset), .depth=parentStack.size()});
+                            edges.emplace(parent_id, idx1, edge_kind, schemaContext);
+                        }
+                        // else parentStack.back().edge_kind=edge_kind;
+                        parentStack.back().edge_kind = EDGE_KIND_AST;
                         hitColon=false;
                         hitComma=false;
                         keyStart = 0;
@@ -874,14 +962,12 @@ struct gbnf_emitter {
                     if(hitPeriod){
                         size_t idx1 = vertices.size();
                         vertices.emplace(idx1, jobject{.obj_type=JSON_NUMBER, .id=idx1, .parent_id=parentStack.back().vertex_id, .key=jsonBuffer.substr(keyStart, keyEnd - keyStart), .value=jsonBuffer.substr(itStart, cursor - itStart), .depth=parentStack.size()});
-                        raw_edges.push(RawEdge{std::get<1>(vertices.back()).parent_id, idx1, edge_kind});
-                        child_counts[std::get<1>(vertices.back()).parent_id]++;
+                        edges.emplace(std::get<1>(vertices.back()).parent_id, idx1, edge_kind, MODE_SCHEMA);
                     }
                     else{
                         size_t idx1 = vertices.size();
                         vertices.emplace(idx1, jobject{.obj_type=JSON_NUMBER, .id=idx1, .parent_id=parentStack.back().vertex_id, .key=jsonBuffer.substr(keyStart, keyEnd - keyStart), .value=jsonBuffer.substr(itStart, cursor - itStart), .depth=parentStack.size()});
-                        raw_edges.push(RawEdge{std::get<1>(vertices.back()).parent_id, idx1, edge_kind});
-                        child_counts[std::get<1>(vertices.back()).parent_id]++;
+                        edges.emplace(std::get<1>(vertices.back()).parent_id, idx1, edge_kind, MODE_SCHEMA);
                     }
                     hitColon=false;
                     hitComma=false;
@@ -904,52 +990,105 @@ struct gbnf_emitter {
                 }
                 cursor++;
             }
-            std::array<size_t, MaxNodes> edge_offsets{};
-            size_t running_sum = 0;
+            // std::array<size_t, MaxNodes> edge_offsets{};
+            // size_t running_sum = 0;
 
-            for (size_t i = 0; i < vertices.size(); ++i) {
-                edge_offsets[i] = running_sum;
-                running_sum += child_counts[i];
-                // if (ref_table.find(std::get<1>(vertices[i]).key)) {
-                //     gbnfAcc.append("#By def: ");
-                //     gbnfAcc.append_int(i);
-                //     gbnfAcc.append(" ::= ");
-                //     gbnfAcc.append(std::get<1>(vertices[i]).key);
-                //     gbnfAcc.append(" , ");
-                //     gbnfAcc.append(std::get<1>(vertices[i]).value);
-                //     gbnfAcc.append("\n");
-                // }
+            // for (size_t i = 0; i < vertices.size(); ++i) {
+            //     edge_offsets[i] = running_sum;
+            //     running_sum += child_counts[i];
+            //     // if (ref_table.find(std::get<1>(vertices[i]).key)) {
+            //     //     gbnfAcc.append("#By def: ");
+            //     //     gbnfAcc.append_int(i);
+            //     //     gbnfAcc.append(" ::= ");
+            //     //     gbnfAcc.append(std::get<1>(vertices[i]).key);
+            //     //     gbnfAcc.append(" , ");
+            //     //     gbnfAcc.append(std::get<1>(vertices[i]).value);
+            //     //     gbnfAcc.append("\n");
+            //     // }
+            // }
+
+    const size_t initial_edge_count = edges.size();
+    for (size_t e = 0; e < initial_edge_count; ++e) {
+        const auto& re = edges[e];
+        if (std::get<2>(re) == EDGE_KIND_PATTERN_PROPERTIES) {
+            size_t synth_id = vertices.size();
+            const auto& target_obj = std::get<1>(vertices[std::get<1>(re)]);
+
+            vertices.emplace(synth_id, jobject{
+                .obj_type = GBNF_PATTERN_KEY,
+                .context = MODE_REGEXKEY,
+                .id = synth_id,
+                .parent_id = 0,
+                .key = target_obj.key,
+                .value = target_obj.value,
+                .is_ref = target_obj.is_ref,
+                .type_mask = target_obj.type_mask,
+                .pattern = target_obj.pattern,
+                .format = target_obj.format,
+                .const_value = target_obj.const_value,
+                .rule_id = std::get<1>(re)
+            });
+            edges.emplace(0, synth_id, EDGE_KIND_DEFINITIONS, MODE_SCHEMA);
+
+            for (size_t sub = 0; sub < initial_edge_count; ++sub) {
+                if (std::get<0>(edges[sub]) == std::get<1>(re)) {
+                    edges.emplace(synth_id, std::get<1>(edges[sub]), std::get<2>(edges[sub]), std::get<3>(edges[sub]));
+                }
             }
+        }
+    }
 
             // Set the final edge size bounds explicitly
-            edges.current_size = raw_edges.size();
+            // edges.current_size = raw_edges.size();
 
             // Populate the final edges table in a single linear pass.
             // Because we use the pre-calculated offsets, all edges share the same source 
             // are automatically written into a perfectly contiguous block!
-            for (size_t i = 0; i < raw_edges.size(); ++i) {
-                size_t src = raw_edges[i].source;
-                size_t dest = raw_edges[i].destination;
+            // for (size_t i = 0; i < raw_edges.size(); ++i) {
+            //     size_t src = raw_edges[i].source;
+            //     size_t dest = raw_edges[i].destination;
                 
-                size_t target_slot = edge_offsets[src];
-                edge_offsets[src]++;
-                edges[target_slot] = std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>{src, dest, raw_edges[i].edge_kind, raw_edges[i].context};
+            //     size_t target_slot = edge_offsets[src];
+            //     edge_offsets[src]++;
+            //     edges[target_slot] = std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>{src, dest, raw_edges[i].edge_kind, raw_edges[i].context};
+            // }
+            // Constexpr in-place stable partition: move required EDGE_KIND_PROPERTIES edges to the front
+            size_t insert_pos = 0;
+            for (size_t i = 0; i < edges.size(); ++i) {
+                const bool is_req_prop =
+                    (std::get<2>(edges[i]) == EDGE_KIND_PROPERTIES) &&
+                    std::get<1>(vertices[std::get<1>(edges[i])]).is_required;
+                if (is_req_prop) {
+                    if (i != insert_pos) {
+                        auto req_edge = edges[i];
+                        for (size_t k = i; k > insert_pos; --k) {
+                            edges[k] = edges[k - 1];
+                        }
+                        edges[insert_pos] = req_edge;
+                    }
+                    ++insert_pos;
+                }
             }
             if(debug){
                 cairns::graph_printer<AccumulatorSize> printer{};
                 cairns::dfs(vertices, edges, printer, 0);
-                // printer.out+="\n";
-                // for (size_t i = 0; i < edges.size(); ++i) {
-                //     printer.out+="# ";
-                //     printer.out.append_uint(std::get<0>(edges[i]));
-                //     printer.out+=" ";
-                //     printer.out.append_uint(std::get<1>(edges[i]));
-                //     printer.out+=" ";
-                //     printer.out.append_uint(std::get<2>(edges[i]));
-                //     printer.out+=" ";
-                //     printer.out.append_uint(std::get<3>(edges[i]));
-                //     printer.out+="\n";
-                // }
+                printer.out+="\n";
+                printer.out+="# number of vertices: ";
+                printer.out.append_uint(vertices.size());
+                printer.out+=", number of edges: ";
+                printer.out.append_uint(edges.size());
+                printer.out+="\n";
+                for (size_t i = 0; i < edges.size(); ++i) {
+                    printer.out+="# ";
+                    printer.out.append_uint(std::get<0>(edges[i]));
+                    printer.out+=" ";
+                    printer.out.append_uint(std::get<1>(edges[i]));
+                    printer.out+=" ";
+                    printer.out.append_uint(std::get<2>(edges[i]));
+                    printer.out+=" ";
+                    printer.out.append_uint(std::get<3>(edges[i]));
+                    printer.out+="\n";
+                }
                 return printer.out;
             }
             else{
@@ -1752,6 +1891,16 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
         //         // }
         //     }
         // };
+
+        template <size_t MaxDepth>
+        constexpr object_scope_frame& current_schema_frame(cairns::fixed_stack<object_scope_frame, MaxDepth>& stack) noexcept {
+            for (size_t i = stack.size(); i > 0; --i) {
+                if (stack[i - 1].context == MODE_SCHEMA) {
+                    return stack[i - 1];
+                }
+            }
+            return stack[0];
+        }
 
         constexpr SCHEMA_TYPE parse_schema_type_token(std::u8string_view tok) noexcept {
             if (tok == u8"null")    return SCHEMA_TYPE_NULL;
