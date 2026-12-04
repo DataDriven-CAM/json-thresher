@@ -639,7 +639,9 @@ TEST_CASE("test jgf 2.0 binding"){
     CHECK_NE(gbnfView.find("graph"), std::string_view::npos);
     CHECK_NE(gbnfView.find("nodes"), std::string_view::npos);
     CHECK_NE(gbnfView.find("edges"), std::string_view::npos);
-    CHECK_NE(gbnfView.find("root"), std::string_view::npos);
+    CHECK_NE(gbnfView.find("directedhyperedge"), std::string_view::npos);
+    CHECK_NE(gbnfView.find("undirectedhyperedge"), std::string_view::npos);
+    CHECK_NE(gbnfView.find("hyperedges"), std::string_view::npos);
     target_test_environment();
     CHECK(validate_gbnf(gbnfView, R"({
   "graph": {
