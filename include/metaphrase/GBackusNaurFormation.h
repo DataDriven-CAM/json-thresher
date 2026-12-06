@@ -237,6 +237,11 @@ namespace sylvanmats::metaphrase{
         size_t length = 0;
     };
 
+    struct enum_literal {
+        std::u8string_view text{};
+        bool is_string = false;
+    };
+
     struct jobject{
         [[=cairns::skip_print{}]] OBJECT_TYPE obj_type = OBJECT_TYPE::JSON_OBJECT;
         [[=cairns::skip_print{}]] SCHEMA_CONTEXT context=SCHEMA_CONTEXT::MODE_SCHEMA;
@@ -260,27 +265,20 @@ namespace sylvanmats::metaphrase{
         std::u8string_view pattern{};           // Regex constraint ("pattern" or "format")
         std::u8string_view format{};
         std::u8string_view const_value{};
-        [[=cairns::skip_print{}]]cairns::fixed_string<256> enum_rule{};
+        [[=cairns::skip_print{}]]cairns::fixed_stack<enum_literal, 32> enum_values{};
         [[=cairns::skip_print{}]] size_t rule_id = 0; // Target vertex ID used in `property-slice-<rule_id>` / `pattern-key-<rule_id>`
         bool is_array=false;
         [[=cairns::skip_print{}]] bool is_sliced = false;
 
         size_t enum_count = 0;
+        bool enum_overflow = false;
 
         constexpr void append_enum_literal(std::u8string_view literal, bool is_string) noexcept {
-            if (enum_count > 0) {
-                enum_rule += " | ";
-            }
-            if (is_string) {
-                enum_rule += "\"\\\"";
-                enum_rule += literal;
-                enum_rule += "\\\"\"";
+            if (enum_count < enum_values.size()) {
+                enum_values[enum_count++] = enum_literal{literal, is_string};
             } else {
-                enum_rule += "\"";
-                enum_rule += literal;
-                enum_rule += "\"";
+                enum_overflow = true;
             }
-            ++enum_count;
         }
     };
 
@@ -352,11 +350,6 @@ struct object_emit_state {
             out += "\"\\\"";
             out += obj.const_value;
             out += "\\\"\"";
-        }
-        else if (!obj.enum_rule.empty()) {
-            // out += "\"\\\"";
-            out += obj.enum_rule.view();
-            // out += "\\\"\"";
         } else if (!obj.pattern.empty()) {
             append_regex_as_quoted_gbnf(out, obj.pattern);
         } else if (!obj.format.empty()) {
@@ -383,12 +376,23 @@ struct object_emit_state {
     }
 
     constexpr void emit_primitive_type(const jobject& obj) noexcept {
-        if (obj.enum_count > 0) {
-            if (obj.enum_count > 1) out += "( ";
-            out += obj.enum_rule.view();
-            if (obj.enum_count > 1) out += " )";
-            return;
+    if (obj.enum_count > 0 && !obj.enum_overflow) {
+        if (obj.enum_count > 1) out += "( ";
+        for (size_t i = 0; i < obj.enum_count; ++i) {
+            if (i > 0) out += " | ";
+            if (obj.enum_values[i].is_string) {
+                out += "\"\\\"";
+                out += obj.enum_values[i].text;
+                out += "\\\"\"";
+            } else {
+                out += "\"";
+                out += obj.enum_values[i].text;
+                out += "\"";
+            }
         }
+        if (obj.enum_count > 1) out += " )";
+        return;
+    }
 
         uint8_t bits = static_cast<uint8_t>(obj.type_mask);
         if (bits == 0) {
@@ -1251,7 +1255,7 @@ for (size_t e = 0; e < base_edge_count; ++e) {
                 .pattern = prop_obj.pattern,
                 .format = prop_obj.format,
                 .const_value = prop_obj.const_value,
-                .enum_rule = prop_obj.enum_rule,
+                .enum_values = prop_obj.enum_values,
                 .rule_id = dst,
                 .is_array = prop_obj.is_array,
                 .is_sliced = prop_obj.is_sliced,
@@ -1289,7 +1293,7 @@ for (size_t e = 0; e < base_edge_count; ++e) {
                 .pattern = target_obj.pattern,
                 .format = target_obj.format,
                 .const_value = target_obj.const_value,
-                .enum_rule = target_obj.enum_rule,
+                .enum_values = target_obj.enum_values,
                 .rule_id = std::get<1>(re)
             });
             edges.emplace(0, synth_id, EDGE_KIND_DEFINITIONS, MODE_SCHEMA);
