@@ -797,4 +797,44 @@ TEST_CASE("GBNF: large all-optional object property slices") {
     CHECK_FALSE(validate_gbnf(gbnfView, R"({"unknown_field": 123})"));
 }
 
+TEST_CASE("GBNF: minLength, maxLength, and x-* vendor extensions") {
+  std::cout<<"GBNF: minLength, maxLength, and x-* vendor extensions"<<std::endl;
+    static constexpr std::u8string_view sample_schema = u8R"({
+  "$schema": "https://json-schema.org",
+  "type": "object",
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 10
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1,
+      "x-intellij-language-injection": "Shell Script"
+    },
+    "tag": {
+      "type": "string",
+      "maxLength": 5
+    }
+  },
+  "required": ["name", "version"],
+  "additionalProperties": false
+})";
+
+    std::cout<<"metaphrase GBackusNaurFormation"<<std::endl;
+    sylvanmats::metaphrase::GBackusNaurFormation<sample_schema.size()> gBackusNaurFormation{};
+    static constexpr auto gbnf = gBackusNaurFormation(sample_schema);
+    constexpr std::string_view gbnfView = gbnf.view();
+    std::cout << gbnfView << std::endl;
+
+    target_test_environment();
+    CHECK(validate_gbnf(gbnfView, R"({"name": "pkg", "version": "1.0.0"})"));
+    CHECK(validate_gbnf(gbnfView, R"({"name": "pkg", "version": "1.0.0", "tag": "alpha"})"));
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({"name": "", "version": "1.0.0"})"));            // minLength: 1 violated
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({"name": "01234567890", "version": "1.0.0"})")); // maxLength: 10 violated
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({"name": "pkg", "version": ""})"));              // minLength: 1 violated
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({"name": "pkg", "version": "1.0.0", "tag": "abcdef"})")); // maxLength: 5 violated
+}
+
 }

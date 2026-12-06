@@ -260,8 +260,8 @@ namespace sylvanmats::metaphrase{
         [[=cairns::print_label{"type"}, =cairns::bitmask_enum{}]] SCHEMA_TYPE type_mask = SCHEMA_TYPE::SCHEMA_TYPE_ANY;
         size_t min_items = 0;                   // Array lower bound ("minItems")
         size_t max_items = std::numeric_limits<size_t>::max(); // Array upper bound ("maxItems")
-        size_t min_length = 0;                  // String lower bound ("minLength")
-        size_t max_length = std::numeric_limits<size_t>::max(); // String upper bound ("maxLength")
+        std::optional<size_t> min_length{};                  // String lower bound ("minLength")
+        std::optional<size_t> max_length{}; // String upper bound ("maxLength")
         std::u8string_view pattern{};           // Regex constraint ("pattern" or "format")
         std::u8string_view format{};
         std::u8string_view const_value{};
@@ -269,7 +269,6 @@ namespace sylvanmats::metaphrase{
         [[=cairns::skip_print{}]] size_t rule_id = 0; // Target vertex ID used in `property-slice-<rule_id>` / `pattern-key-<rule_id>`
         bool is_array=false;
         [[=cairns::skip_print{}]] bool is_sliced = false;
-
         size_t enum_count = 0;
         bool enum_overflow = false;
 
@@ -354,6 +353,14 @@ struct object_emit_state {
             append_regex_as_quoted_gbnf(out, obj.pattern);
         } else if (!obj.format.empty()) {
             out += resolve_string_rule(obj.format);
+        } else if (obj.min_length.has_value() || obj.max_length.has_value()) {
+            out += "\"\\\"\" [^\"\\\\]{";
+            out.append_uint(obj.min_length.value_or(0));
+            out += ",";
+            if (obj.max_length.has_value()) {
+                out.append_uint(*obj.max_length);
+            }
+            out += "} \"\\\"\"";
         } else {
             out += "string";
         }
@@ -708,7 +715,6 @@ struct object_emit_state {
     class GBackusNaurFormation{
         private:
         static constexpr size_t MaxNodes = std::max(size_t{128}, BufferSize / 16);
-        static constexpr size_t TotalRuleSlots = MaxNodes * 3;
         static constexpr size_t AccumulatorSize = std::max(size_t{16384}, BufferSize * 4);
         static constexpr bool debug=false;
 
@@ -845,7 +851,7 @@ struct object_emit_state {
                         parentStack.back().edge_kind == EDGE_KIND_ANYOF ||
                         !is_schema_keyword(current_key));
 
-                    if (creates_vertex) {
+                    if (creates_vertex && !is_metadata_only_keyword(current_key)) {
                         vertices.emplace(idx1, jobject{.obj_type = JSON_OBJECT, .context = schemaContext, .id = idx1, .parent_id = parent_id, .key = current_key, .value = jsonBuffer.substr(cursor, 1), .depth = parentStack.size()});
                         if (idx1 > 0) {
                             edges.emplace(parent_id, idx1, edge_kind, schemaContext);
@@ -1045,9 +1051,9 @@ struct object_emit_state {
                         SCHEMA_CONTEXT schemaContext=(current_key==u8"patternProperties") ? MODE_REGEXKEY : (!parentStack.empty() && current_key==u8"properties") ? MODE_DATAKEY : MODE_SCHEMA;
                         const bool is_literal_key_mode = (schemaContext == MODE_DATAKEY || schemaContext == MODE_REGEXKEY);
                         if (edge_kind!=EDGE_KIND_PROPERTIES && (current_key == u8"$schema" || current_key == u8"$id" || current_key == u8"$comment" || current_key == u8"title" || current_key == u8"description"
-                              || current_key == u8"tsType" || current_key == u8"examples" || current_key == u8"vocabulary" || current_key == u8"default")) {
+                              || current_key == u8"tsType" || current_key == u8"examples" || current_key == u8"vocabulary" || current_key == u8"default" || current_key.starts_with(u8"x-"))) {
                             cursor++;
-                            if (current_key == u8"examples" || current_key == u8"default") {
+                            if (current_key == u8"examples" || current_key == u8"default" || current_key.starts_with(u8"x-")) {
                                 // 1. Skip past the colon and any leading formatting whitespace
                                 while (cursor < jsonBuffer.size() && 
                                     (jsonBuffer[cursor] == ':' || jsonBuffer[cursor] == ' ' || 
@@ -1176,7 +1182,6 @@ struct object_emit_state {
                     bool hitPeriod=(jsonBuffer[cursor]=='.') ? true : false;
                     size_t c=0;
                     while((jsonBuffer[cursor]>='0' && jsonBuffer[cursor]<='9') || jsonBuffer[cursor]=='.'){if(!hitPeriod && jsonBuffer[cursor]=='.')hitPeriod=true;cursor++;c++;};
-                    double val{};
                     std::u8string_view current_key = (keyEnd > keyStart) ? jsonBuffer.substr(keyStart, keyEnd - keyStart) : u8"";
                     size_t parent_id=parentStack.empty() ? 0 : parentStack.back().vertex_id;
                     SCHEMA_CONTEXT schemaContext=(!parentStack.empty() && std::get<1>(vertices[parentStack.back().vertex_id]).key==u8"properties") ? MODE_DATAKEY : MODE_SCHEMA;
@@ -1184,7 +1189,12 @@ struct object_emit_state {
                     if(parentStack.back().is_array && edge_kind==EDGE_KIND_ENUM){
                         std::get<1>(vertices[parentStack.back().vertex_id]).append_enum_literal(jsonBuffer.substr(keyStart, keyEnd - keyStart), false);
                     }
-                    if(hitPeriod){
+                    if (edge_kind==EDGE_KIND_MIN_LENGTH) {
+                        std::get<1>(vertices[parentStack.back().vertex_id]).min_length = parsed_uint(jsonBuffer.substr(itStart, cursor - itStart));
+                    } else if (edge_kind==EDGE_KIND_MAX_LENGTH) {
+                        std::get<1>(vertices[parentStack.back().vertex_id]).max_length = parsed_uint(jsonBuffer.substr(itStart, cursor - itStart));
+                    }
+                    else if(hitPeriod){
                         size_t idx1 = vertices.size();
                         vertices.emplace(idx1, jobject{.obj_type=JSON_NUMBER, .id=idx1, .parent_id=parentStack.back().vertex_id, .key=jsonBuffer.substr(keyStart, keyEnd - keyStart), .value=jsonBuffer.substr(itStart, cursor - itStart), .depth=parentStack.size()});
                         edges.emplace(std::get<1>(vertices.back()).parent_id, idx1, edge_kind, MODE_SCHEMA);
@@ -1333,20 +1343,6 @@ for (size_t e = 0; e < base_edge_count; ++e) {
 
     }
 
-            // Set the final edge size bounds explicitly
-            // edges.current_size = raw_edges.size();
-
-            // Populate the final edges table in a single linear pass.
-            // Because we use the pre-calculated offsets, all edges share the same source 
-            // are automatically written into a perfectly contiguous block!
-            // for (size_t i = 0; i < raw_edges.size(); ++i) {
-            //     size_t src = raw_edges[i].source;
-            //     size_t dest = raw_edges[i].destination;
-                
-            //     size_t target_slot = edge_offsets[src];
-            //     edge_offsets[src]++;
-            //     edges[target_slot] = std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>{src, dest, raw_edges[i].edge_kind, raw_edges[i].context};
-            // }
             // Constexpr in-place stable partition: move required EDGE_KIND_PROPERTIES edges to the front
             size_t insert_pos = 0;
             for (size_t i = 0; i < edges.size(); ++i) {
@@ -1494,8 +1490,8 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
             if(key == u8"exclusiveMaximum") throw "JSON Schema keyword not implemented: exclusiveMaximum";
             if(key == u8"minimum") throw "JSON Schema keyword not implemented: minimum";
             if(key == u8"exclusiveMinimum") throw "JSON Schema keyword not implemented: exclusiveMinimum";
-            if(key == u8"maxLength") throw "JSON Schema keyword not implemented: maxLength";
-            if(key == u8"minLength") throw "JSON Schema keyword not implemented: minLength";
+            if(key == u8"maxLength") true;
+            if(key == u8"minLength") true;
             if(key == u8"pattern") return true;
             if(key == u8"format") return true;
             if(key == u8"contentMediaType") throw "JSON Schema keyword not implemented: contentMediaType";
@@ -1529,6 +1525,7 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
             if(key == u8"if") throw "JSON Schema keyword not implemented: if";
             if(key == u8"then") throw "JSON Schema keyword not implemented: then";
             if(key == u8"else") throw "JSON Schema keyword not implemented: else";
+            if(key.starts_with(u8"x-")) return true;
             return false;
         };
 
@@ -1597,226 +1594,64 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
             return EDGE_KIND_AST;
         }
 
-        constexpr std::u8string_view getPrimitiveName(OBJECT_TYPE type) {
-            switch (type) {
-                case JSON_STRING: return u8"string";
-                case JSON_NUMBER: return u8"number";
-                case JSON_INTEGER: return u8"integer";
-                case JSON_BOOLEAN: return u8"boolean";
-                case JSON_NULL: return u8"null";
-                default: return u8"";
-            }
+        constexpr size_t parsed_uint(std::u8string_view num_sv){
+            size_t val = 0; for (char8_t c : num_sv) val = val * 10 + (c - u8'0');
+            return val;
         }
 
-        // template<size_t VCapacity, size_t ECapacity>
-        // constexpr std::u8string_view findType(const size_t u, std::array<size_t, VCapacity>& child_counts,
-        //     const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
-        //     const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
-        //     const std::array<size_t, VCapacity>& edge_start_idx)
-        // {
-        //     std::u8string_view type = u8"";
-        //     size_t current_edge_idx = 0;
-        //     while(current_edge_idx<child_counts[u]){
-        //         size_t inner_edge = edge_start_idx[u] + current_edge_idx;
-        //         size_t w = std::get<1>(edges[inner_edge]);
-        //         const auto& w_obj = std::get<1>(vertices[w]);
-        //         if(type.empty() && (w_obj.key == u8"type" || std::get<2>(edges[inner_edge])==EDGE_KIND_TYPE)){
-        //             type=w_obj.value;
-        //             if(w_obj.obj_type==JSON_ARRAY){
-        //                 size_t inner_w_edge = edge_start_idx[w];
-        //                 size_t x = std::get<1>(edges[inner_w_edge]);
-        //                 const auto& x_obj = std::get<1>(vertices[x]);
-        //                 type=x_obj.value;
-        //             }
-        //         }
-        //         current_edge_idx++;
-        //     }
-        //     return type;
-        // };
-
-        // template<size_t VCapacity, size_t ECapacity>
-        // constexpr std::u8string_view find(std::u8string_view key, EDGE_KIND kind, const size_t u, std::array<size_t, VCapacity>& child_counts,
-        //     const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
-        //     const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
-        //     const std::array<size_t, VCapacity>& edge_start_idx, cairns::fixed_map<std::u8string_view, size_t, VCapacity>& ref_table, std::array<std::u8string_view, MaxNodes>& rule_symbol_names)
-        // {
-        //     std::u8string_view value = u8"";
-        //     size_t current_edge_idx = 0;
-        //     while(current_edge_idx<child_counts[u]){
-        //         size_t inner_edge = edge_start_idx[u] + current_edge_idx;
-        //         size_t w = std::get<1>(edges[inner_edge]);
-        //         const auto& w_obj = std::get<1>(vertices[w]);
-        //         if(value.empty() && (w_obj.key == key || std::get<2>(edges[inner_edge])==kind)){
-        //             if(size_t* r=nullptr; (r = ref_table.find(w_obj.value)) && std::get<2>(edges[inner_edge]) == EDGE_KIND_REF && false){
-        //                 value=std::get<1>(vertices[*r]).value;
-        //                 // rule_symbol_names[*r]=w_obj.value;
-        //             }
-        //             else
-        //                 value=w_obj.value;
-        //             if(w_obj.obj_type==JSON_ARRAY){
-        //                 size_t inner_w_edge = edge_start_idx[w];
-        //                 size_t x = std::get<1>(edges[inner_w_edge]);
-        //                 const auto& x_obj = std::get<1>(vertices[x]);
-        //                 value=x_obj.value;
-        //             }
-        //         }
-        //         current_edge_idx++;
-        //     }
-        //     return value;
-        // };
-
-        // template<size_t VCapacity, size_t ECapacity>
-        // constexpr std::u8string_view findItems(const size_t u, std::array<size_t, VCapacity>& child_counts,
-        //     const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
-        //     const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
-        //     const std::array<size_t, VCapacity>& edge_start_idx, cairns::fixed_map<std::u8string_view, size_t, VCapacity>& ref_table, std::array<std::u8string_view, MaxNodes>& rule_symbol_names)
-        // {
-        //     std::u8string_view items = u8"";
-        //     size_t current_edge_idx = 0;
-        //     while(current_edge_idx<child_counts[u]){
-        //         size_t inner_edge = edge_start_idx[u] + current_edge_idx;
-        //         size_t v = std::get<1>(edges[inner_edge]);
-        //         const auto& v_obj = std::get<1>(vertices[v]);
-        //         if(std::get<2>(edges[inner_edge]) == EDGE_KIND_ITEMS){
-        //             if(size_t* r=nullptr; (r = ref_table.find(v_obj.key)) && std::get<2>(edges[inner_edge]) == EDGE_KIND_REF && false){
-        //                 items=std::get<1>(vertices[*r]).key;
-        //                 // rule_symbol_names[*r]=v_obj.key;
-        //             }
-        //             else
-        //                 items=v_obj.value;
-        //             break;
-        //         }
-        //         current_edge_idx++;
-        //     }
-        //     return items;
-        // };
-
-        // template<size_t VCapacity, size_t ECapacity>
-        // constexpr std::u8string_view findAdditionalProperties(const size_t u, std::array<size_t, VCapacity>& child_counts,
-        //     const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
-        //     const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
-        //     const std::array<size_t, VCapacity>& edge_start_idx,cairns::fixed_map<std::u8string_view, size_t, VCapacity>& ref_table, std::array<std::u8string_view, MaxNodes>& rule_symbol_names)
-        // {
-        //     std::u8string_view additionalProperties = u8"";
-        //     size_t current_edge_idx = 0;
-        //     while(current_edge_idx<child_counts[u]){
-        //         size_t inner_edge = edge_start_idx[u] + current_edge_idx;
-        //         size_t v = std::get<1>(edges[inner_edge]);
-        //         const auto& v_obj = std::get<1>(vertices[v]);
-        //         if(std::get<2>(edges[inner_edge]) == EDGE_KIND_ADDITIONAL_PROPERTIES){
-        //             if(size_t* r=nullptr;(r = ref_table.find(v_obj.value)) &&  false){
-        //                 additionalProperties=std::get<1>(vertices[*r]).key;
-        //                 // rule_symbol_names[*r]=v_obj.key;
-        //             }
-        //             else
-        //                 additionalProperties=v_obj.value;
-        //             break;
-        //         }
-        //         current_edge_idx++;
-        //     }
-        //     return additionalProperties;
-        // };
-
-        // template<size_t VCapacity, size_t ECapacity>
-        // constexpr void findRequiredArray(const size_t u, std::array<size_t, VCapacity>& child_counts,
-        //     const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
-        //     const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
-        //     const std::array<size_t, VCapacity>& edge_start_idx, cairns::fixed_stack<std::u8string_view, 128>& required_array)
-        // {
-        //     size_t current_edge_idx = 0;
-        //     while(current_edge_idx<child_counts[u]){
-        //         size_t inner_edge = edge_start_idx[u] + current_edge_idx;
-        //         size_t w = std::get<1>(edges[inner_edge]);
-        //         const auto& w_obj = std::get<1>(vertices[w]);
-        //         if(std::get<2>(edges[inner_edge]) == EDGE_KIND_REQUIRED){
-        //             required_array.emplace(w_obj.value);
-        //         }
-        //         current_edge_idx++;
-        //     }
-        // };
-
-        // template<size_t VCapacity, size_t ECapacity>
-        // constexpr void findEnumerationArray(const size_t u, std::array<size_t, VCapacity>& child_counts,
-        //     const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
-        //     const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
-        //     const std::array<size_t, VCapacity>& edge_start_idx, cairns::fixed_stack<std::u8string_view, 128>& enumerated_array)
-        // {
-        //     size_t current_edge_idx = 0;
-        //     while(current_edge_idx<child_counts[u]){
-        //         size_t inner_edge = edge_start_idx[u] + current_edge_idx;
-        //         size_t w = std::get<1>(edges[inner_edge]);
-        //         const auto& w_obj = std::get<1>(vertices[w]);
-        //         if(std::get<2>(edges[inner_edge]) == EDGE_KIND_ENUM){
-        //             enumerated_array.emplace(w_obj.value);
-        //         }
-        //         current_edge_idx++;
-        //     }
-        // };
-
-        // template<size_t VCapacity, size_t ECapacity>
-        // constexpr void findPrefixItemsArray(const size_t u, std::array<size_t, VCapacity>& child_counts,
-        //     const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
-        //     const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
-        //     const std::array<size_t, VCapacity>& edge_start_idx, cairns::fixed_stack<std::u8string_view, 128>& prefix_items_array)
-        // {
-        //     size_t current_edge_idx = 0;
-        //     while(current_edge_idx<child_counts[u]){
-        //         size_t inner_edge = edge_start_idx[u] + current_edge_idx;
-        //         size_t v = std::get<1>(edges[inner_edge]);
-        //         const auto& v_obj = std::get<1>(vertices[v]);
-        //         if(std::get<2>(edges[inner_edge]) == EDGE_KIND_PREFIX_ITEMS){
-        //             size_t current_edge_v_idx = 0;
-        //             while(current_edge_v_idx<child_counts[v]){
-        //                 size_t inner_v_edge = edge_start_idx[v] + current_edge_v_idx;
-        //                 size_t v = std::get<1>(edges[inner_v_edge]);
-        //                 const auto& w_obj = std::get<1>(vertices[v]);
-        //                 prefix_items_array.emplace(w_obj.value);
-        //                 current_edge_v_idx++;
-        //             }
-        //         }
-        //         current_edge_idx++;
-        //     }
-        // };
-
-        template<size_t VCapacity>
-        constexpr size_t resolve_ref_pointer(
-            const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
-            std::u8string_view ref_path
-        ) {
-            // Stripping the leading #/ if present
-            if (ref_path.starts_with(u8"#/")) {
-                ref_path.remove_prefix(2);
-            }
-
-            // A standard JSON pointer uses '/' as a structural delimiter.
-            // For flat schema architectures, the final segment is typically the target key.
-            size_t last_slash = ref_path.find_last_of('/');
-            std::u8string_view target_key = (last_slash == std::u8string_view::npos)
-                                        ? ref_path 
-                                        : ref_path.substr(last_slash + 1);
-
-            // Scan vertices to find the matching definition anchor node
-            for (size_t i = 0; i < vertices.size(); i++) {
-                const auto& obj = std::get<1>(vertices[i]);
-                if (obj.key == target_key) {
-                    return obj.id; // Return matching vertex index
-                }
-            }
-
-            return 0; // Fallback to root if unresolvable
+        constexpr bool is_metadata_only_keyword(std::u8string_view key){
+             return key==u8"$schema" || key==u8"$id" || key==u8"$comment" || key==u8"$vocabulary" || key==u8"title" || key==u8"description" || key==u8"default" || key==u8"examples" || key==u8"tsType" || key.starts_with(u8"x-");
         };
 
-        constexpr std::string_view sanitize_rule_name(std::u8string_view u8key) {
-            // Cast the u8 string view to a standard string view for manipulation
-            std::string_view key(reinterpret_cast<const char*>(u8key.data()), u8key.size());
-            if (key.starts_with("#/")) {
-                size_t last_slash = key.find_last_of('/');
-                if (last_slash != std::string_view::npos) {
-                    return key.substr(last_slash + 1);
+        constexpr void skip_json_value(std::u8string_view jsonBuffer, size_t& cursor) noexcept {
+            // 1. Advance past the key's closing quote, ':', and any whitespace
+            ++cursor;
+            while (cursor < jsonBuffer.size() &&
+                (jsonBuffer[cursor] == u8':' || jsonBuffer[cursor] == u8' ' ||
+                    jsonBuffer[cursor] == u8'\t' || jsonBuffer[cursor] == u8'\n' || jsonBuffer[cursor] == u8'\r')) {
+                ++cursor;
+            }
+            if (cursor >= jsonBuffer.size()) return;
+
+            const char8_t head = jsonBuffer[cursor];
+            if (head == u8'[' || head == u8'{') {
+                size_t depth = 0;
+                while (cursor < jsonBuffer.size()) {
+                    const char8_t c = jsonBuffer[cursor];
+                    if (c == u8'"') {
+                        ++cursor;
+                        while (cursor < jsonBuffer.size() && jsonBuffer[cursor] != u8'"') {
+                            if (jsonBuffer[cursor] == u8'\\') ++cursor;
+                            ++cursor;
+                        }
+                    } else if (c == u8'[' || c == u8'{') {
+                        ++depth;
+                    } else if (c == u8']' || c == u8'}') {
+                        --depth;
+                        if (depth == 0) {
+                            return; // Outer loop's ++cursor will step past closing ']' or '}'
+                        }
+                    }
+                    ++cursor;
+                }
+            } else if (head == u8'"') {
+                ++cursor;
+                while (cursor < jsonBuffer.size() && jsonBuffer[cursor] != u8'"') {
+                    if (jsonBuffer[cursor] == u8'\\') ++cursor;
+                    ++cursor;
+                }
+                // Outer loop's ++cursor will step past closing '"'
+            } else {
+                while (cursor + 1 < jsonBuffer.size()) {
+                    const char8_t next = jsonBuffer[cursor + 1];
+                    if (next == u8',' || next == u8'}' || next == u8']' ||
+                        next == u8' ' || next == u8'\t' || next == u8'\n' || next == u8'\r') {
+                        return; // Outer loop's ++cursor will land on ',' / '}' / ']'
+                    }
+                    ++cursor;
                 }
             }
-            return key;
-        }
-
+        };
+        
     };
 }
