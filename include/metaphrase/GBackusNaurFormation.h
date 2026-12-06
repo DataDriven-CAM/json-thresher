@@ -318,15 +318,25 @@ struct array_emit_state {
 
 template <size_t AccumulatorSize, size_t MaxDepth = 64>
 struct gbnf_emitter {
+    std::span<const std::tuple<size_t, jobject>> vertices{};
     cairns::fixed_string<AccumulatorSize> out{};
     gbnf_tail_features tail_features{};
 
-    struct object_emit_state {
-        size_t prop_count = 0;
-        bool has_required_before = false;
-        bool has_add_prop_schema = false;
-        size_t add_prop_start = 0;
+    struct prop_span {
+        size_t start = 0;
+        size_t end = 0;
     };
+
+struct object_emit_state {
+    size_t prop_count = 0;
+    bool has_required_before = false;
+    bool has_add_prop_schema = false;
+    size_t add_prop_start = 0;
+    size_t props_start = 0;
+    size_t current_opt_start = 0;
+    std::array<prop_span, 64> opt_spans{};
+    size_t opt_count = 0;
+};
 
     cairns::fixed_stack<object_emit_state, MaxDepth> obj_stack{};
     cairns::fixed_stack<array_emit_state, MaxDepth> array_stack{};
@@ -334,6 +344,7 @@ struct gbnf_emitter {
     cairns::fixed_stack<EDGE_KIND, MaxDepth> edge_stack{};
 
     EDGE_KIND incoming_edge = EDGE_KIND::EDGE_KIND_NONE;
+    size_t span_start = 0;
 
     constexpr void emit_string_constraint(const jobject& obj) noexcept {
         if (!obj.const_value.empty()) {
@@ -445,6 +456,11 @@ struct gbnf_emitter {
                 append_regex_as_quoted_gbnf(out, obj.key);
                 out += " ws \":\" ws ";
             }
+            else if (obj.obj_type == GBNF_ITEM_BLOCK) {
+                out += "item-block-";
+                out.append_uint(obj.rule_id);
+                out += " ::= ";
+            }
             else{
                 if(obj.obj_type==JSON_META_ROOT){
                     out += std::u8string_view(u8"meta");
@@ -458,11 +474,19 @@ struct gbnf_emitter {
         // 2. Object property key & separator
         if (is_property && !obj_stack.empty()) {
             auto& st = obj_stack.back();
-            if (!obj.is_required) {
+            if (obj.is_required) {
+                st.has_required_before = true;
+                if (st.prop_count > 0) {
+                    out += "\",\" ws ";
+                }
+            } else if (st.has_required_before) {
                 out += "( ";
-            }
-            if (st.prop_count > 0) {
-                out += "\",\" ws ";
+                if (st.prop_count > 0) {
+                    out += "\",\" ws ";
+                }
+            } else {
+                // Object has NO required properties yet -> record raw span without `( ` or leading comma
+                st.current_opt_start = out.size();
             }
             out += "\"\\\"";
             out += obj.key;
@@ -501,7 +525,7 @@ struct gbnf_emitter {
                 out += "object";
             } else {
                 out += "\"{\" ws ";
-                obj_stack.emplace(0, false);
+                obj_stack.emplace(0, false, false, 0, out.size());
             }
         } else if (has_type(obj.type_mask, SCHEMA_TYPE_ARRAY)) {
             out += "\"[\" ws ";
@@ -536,6 +560,14 @@ struct gbnf_emitter {
             }
             return cairns::dfs_control::prune_branch;
         }
+        if(std::get<2>(e_data) == EDGE_KIND_ITEMS){
+            const auto& target = std::get<1>(vertices[v]);
+            if (!target.is_ref && has_type(target.type_mask, SCHEMA_TYPE_OBJECT)) {
+                out += "item-block-";
+                out.append_uint(v);
+                return cairns::dfs_control::prune_branch;
+            }
+        }
         return cairns::dfs_control::continue_dfs;
     }
 
@@ -562,16 +594,52 @@ struct gbnf_emitter {
         // Close object or array container
         if (has_type(obj.type_mask, SCHEMA_TYPE_OBJECT)) {
             if (!(child_count == 0 && obj.additional_properties)) {
-                object_emit_state st{};
                 if (!obj_stack.empty()) {
-                    st = obj_stack.back();
+                object_emit_state& st = obj_stack.back();
+                    if (st.has_add_prop_schema && st.add_prop_start <= out.size()) {
+                        std::string_view val_rule = out.view().substr(st.add_prop_start, out.size() - st.add_prop_start);
+                        out += " ( \",\" ws string ws \":\" ws ";
+                        out += val_rule;
+                        out += " )* )?";
+                    }
+                    if (!st.has_required_before && st.opt_count > 0) {
+                        cairns::fixed_string<AccumulatorSize> tmp{};
+                        const size_t n = st.opt_count;
+                        if (n <= 8) {
+                            // Suffix cascade: ( P0 ( "," ws P1 )? ( "," ws P2 )? | P1 ( "," ws P2 )? | P2 )?
+                            tmp += "( ";
+                            for (size_t i = 0; i < n; ++i) {
+                                if (i > 0) tmp += " | ";
+                                auto sp0 = st.opt_spans[i];
+                                tmp += out.view().substr(sp0.start, sp0.end - sp0.start);
+                                for (size_t j = i + 1; j < n; ++j) {
+                                    auto spj = st.opt_spans[j];
+                                    tmp += "( \",\" ws ";
+                                    tmp += out.view().substr(spj.start, spj.end - spj.start);
+                                    tmp += " )?";
+                                }
+                            }
+                            tmp += " )?";
+                        } else {
+                            // Linear O(N) alternation for large all-optional schemas (package.json, csl-data.json)
+                            tmp += "( ( ";
+                            for (size_t i = 0; i < n; ++i) {
+                                if (i > 0) tmp += " | ";
+                                auto sp = st.opt_spans[i];
+                                tmp += out.view().substr(sp.start, sp.end - sp.start);
+                            }
+                            tmp += " ) ( \",\" ws ( ";
+                            for (size_t i = 0; i < n; ++i) {
+                                if (i > 0) tmp += " | ";
+                                auto sp = st.opt_spans[i];
+                                tmp += out.view().substr(sp.start, sp.end - sp.start);
+                            }
+                            tmp += " ) )* )?";
+                        }
+                        out.length = st.props_start;//truncate(st.props_start); // Or set length = st.props_start
+                        out += tmp.view();
+                    }
                     obj_stack.pop();
-                }
-                if (st.has_add_prop_schema && st.add_prop_start <= out.size()) {
-                    std::string_view val_rule = out.view().substr(st.add_prop_start, out.size() - st.add_prop_start);
-                    out += " ( \",\" ws string ws \":\" ws ";
-                    out += val_rule;
-                    out += " )* )?";
                 }
                 out += " ws \"}\"";
             }
@@ -595,8 +663,13 @@ struct gbnf_emitter {
         }
 
         // Close optional property wrapper if entered via EDGE_KIND_PROPERTIES and not required
-        if (entered_via == EDGE_KIND::EDGE_KIND_PROPERTIES && !obj.is_required) {
-            out += " )?";
+        if (entered_via == EDGE_KIND::EDGE_KIND_PROPERTIES && !obj.is_required && !obj_stack.empty()) {
+            auto& st = obj_stack.back();
+            if (st.has_required_before) {
+                out += " )?";
+            } else if (st.opt_count < 64) {
+                st.opt_spans[st.opt_count++] = prop_span{st.current_opt_start, out.size()};
+            }
         }
 
         // Terminate top-level GBNF rule line
@@ -787,7 +860,32 @@ struct gbnf_emitter {
                 else if(jsonBuffer[cursor]=='['){
                    size_t idx1 = vertices.size();
                     std::u8string_view current_key = (keyEnd > keyStart) ? jsonBuffer.substr(keyStart, keyEnd - keyStart) : u8"";
-                    
+                    if (parentStack.back().context != MODE_DATAKEY &&
+                        parentStack.back().context != MODE_REGEXKEY &&
+                        (current_key == u8"examples" || current_key == u8"default")) {
+                        size_t depth = 1;
+                        ++cursor;
+                        while (cursor < jsonBuffer.size() && depth > 0) {
+                            if (jsonBuffer[cursor] == '"') {
+                                ++cursor;
+                                while (cursor < jsonBuffer.size() && jsonBuffer[cursor] != '"') {
+                                    if (jsonBuffer[cursor] == '\\') ++cursor;
+                                    ++cursor;
+                                }
+                            } else if (jsonBuffer[cursor] == '[') {
+                                ++depth;
+                            } else if (jsonBuffer[cursor] == ']') {
+                                --depth;
+                            }
+                            ++cursor;
+                        }
+                        --cursor; // Loop increment will advance past closing ']'
+                        keyStart = 0;
+                        keyEnd = 0;
+                        hitColon = false;
+                        continue;
+                    }
+
                     EDGE_KIND edge_kind=getEdgeKind(current_key);
                     if(edge_kind==EDGE_KIND_DEFINITIONS && parentStack.size()>1)parentStack.pop();
                     size_t parent_id=parentStack.empty() ? 0 : parentStack.back().vertex_id;
@@ -1139,6 +1237,33 @@ struct gbnf_emitter {
                 }
             }
         }
+        if (std::get<2>(re) == EDGE_KIND_ITEMS) {
+            const auto& target_obj = std::get<1>(vertices[std::get<1>(re)]);
+            if (has_type(target_obj.type_mask, SCHEMA_TYPE_OBJECT)) {
+                size_t synth_id = vertices.size();
+                vertices.emplace(synth_id, jobject{
+                    .obj_type = GBNF_ITEM_BLOCK,
+                    .context = MODE_SCHEMA,
+                    .id = synth_id,
+                    .parent_id = 0,
+                    .key = target_obj.key,
+                    .value = target_obj.value,
+                    .additional_properties = target_obj.additional_properties,
+                    .type_mask = target_obj.type_mask,
+                    .rule_id = std::get<1>(re)
+                });
+                edges.emplace(0, synth_id, EDGE_KIND_DEFINITIONS, MODE_SCHEMA);
+
+                // Forward outgoing edges of `re.destination` (e.g. its properties) to `synth_id`
+                const size_t current_edge_count = edges.size();
+                for (size_t sub = 0; sub < current_edge_count; ++sub) {
+                    if (std::get<0>(edges[sub]) == std::get<1>(re)) {
+                        edges.emplace(synth_id, std::get<1>(edges[sub]), std::get<2>(edges[sub]), std::get<3>(edges[sub]));
+                    }
+                }
+            }
+        }
+
     }
 
             // Set the final edge size bounds explicitly
@@ -1195,7 +1320,7 @@ struct gbnf_emitter {
                 return printer.out;
             }
             else{
-                gbnf_emitter<AccumulatorSize> emitter{};
+                gbnf_emitter<AccumulatorSize> emitter{.vertices = std::span{vertices.data(), vertices.size()}};
                 emitter.out += "# --- METAPHRASED LLAMA COMPATIBLE GBNF GRAMMAR ---\n";
                 emitter.out += "# Generated automatically from source JSON Schema definitions\n\n";
                 cairns::dfs(vertices, edges, emitter, 0);
