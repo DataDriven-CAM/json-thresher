@@ -765,4 +765,36 @@ TEST_CASE("test meta of typing") {
   }
 }
 
+TEST_CASE("GBNF: large all-optional object property slices") {
+    static constexpr std::u8string_view sample_schema = u8R"({
+  "$schema": "https://json-schema.org",
+  "type": "object",
+  "properties": {
+    "name":        { "type": "string" },
+    "version":     { "type": "string" },
+    "description": { "type": "string" },
+    "main":        { "type": "string" },
+    "license":     { "type": "string" },
+    "private":     { "type": "boolean" },
+    "workspaces":  { "type": "array", "items": { "type": "string" } },
+    "scripts":     { "type": "object", "additionalProperties": { "type": "string" } },
+    "keywords":    { "type": "array", "items": { "type": "string" } },
+    "homepage":    { "type": "string" }
+  },
+  "additionalProperties": false
+})";
+
+    sylvanmats::metaphrase::GBackusNaurFormation<sample_schema.size()> gBackusNaurFormation{};
+    static constexpr auto gbnf = gBackusNaurFormation(sample_schema);
+    constexpr std::string_view gbnfView = gbnf.view();
+    std::cout << gbnfView << std::endl;
+
+    CHECK_NE(gbnfView.find("property-slice-"), std::string_view::npos);
+    target_test_environment();
+    CHECK(validate_gbnf(gbnfView, R"({})"));
+    CHECK(validate_gbnf(gbnfView, R"({"name": "json-thresher", "version": "0.1.0", "private": true})"));
+    CHECK(validate_gbnf(gbnfView, R"({"scripts": {"test": "make test"}, "keywords": ["gbnf", "cpp26"]})"));
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({"unknown_field": 123})"));
+}
+
 }

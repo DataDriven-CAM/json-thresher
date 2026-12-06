@@ -263,6 +263,7 @@ namespace sylvanmats::metaphrase{
         [[=cairns::skip_print{}]]cairns::fixed_string<256> enum_rule{};
         [[=cairns::skip_print{}]] size_t rule_id = 0; // Target vertex ID used in `property-slice-<rule_id>` / `pattern-key-<rule_id>`
         bool is_array=false;
+        [[=cairns::skip_print{}]] bool is_sliced = false;
 
         size_t enum_count = 0;
 
@@ -449,7 +450,14 @@ struct object_emit_state {
 
         // 1. Top-level GBNF production header (direct child of silent #0 ROOT)
         if (obj.parent_id == 0) {
-            if (obj.obj_type == GBNF_PATTERN_KEY) {
+            if (obj.obj_type == GBNF_PROPERTY_SLICE) {
+                out += "property-slice-";
+                out.append_uint(obj.rule_id);
+                out += " ::= \"\\\"";
+                out += obj.key;
+                out += "\\\"\" ws \":\" ws ";
+            }
+            else if (obj.obj_type == GBNF_PATTERN_KEY) {
                 out += "pattern-key-";
                 out.append_uint(obj.rule_id);
                 out += " ::= ";
@@ -544,6 +552,19 @@ struct object_emit_state {
         size_t /*edge_idx*/, size_t /*total_edges*/
     ) noexcept {
         incoming_edge = std::get<2>(e_data);
+        if (incoming_edge == EDGE_KIND::EDGE_KIND_PROPERTIES &&
+            v < vertices.size() && std::get<1>(vertices[v]).is_sliced &&
+            !obj_stack.empty()) {
+            auto& st = obj_stack.back();
+            st.current_opt_start = out.size();
+            out += "property-slice-";
+            out.append_uint(v);
+            if (st.opt_count < 64) {
+                st.opt_spans[st.opt_count++] = prop_span{st.current_opt_start, out.size()};
+            }
+            st.prop_count++;
+            return cairns::dfs_control::prune_branch;
+        }
         if(std::get<2>(e_data) == EDGE_KIND_PATTERN_PROPERTIES){
             if (!obj_stack.empty() && obj_stack.back().prop_count > 0) {
                 out += "( \",\" ws ";
@@ -1190,22 +1211,64 @@ struct object_emit_state {
                 }
                 cursor++;
             }
-            // std::array<size_t, MaxNodes> edge_offsets{};
-            // size_t running_sum = 0;
 
-            // for (size_t i = 0; i < vertices.size(); ++i) {
-            //     edge_offsets[i] = running_sum;
-            //     running_sum += child_counts[i];
-            //     // if (ref_table.find(std::get<1>(vertices[i]).key)) {
-            //     //     gbnfAcc.append("#By def: ");
-            //     //     gbnfAcc.append_int(i);
-            //     //     gbnfAcc.append(" ::= ");
-            //     //     gbnfAcc.append(std::get<1>(vertices[i]).key);
-            //     //     gbnfAcc.append(" , ");
-            //     //     gbnfAcc.append(std::get<1>(vertices[i]).value);
-            //     //     gbnfAcc.append("\n");
-            //     // }
-            // }
+// Count optional vs required EDGE_KIND_PROPERTIES children per vertex
+std::array<size_t, MaxNodes> opt_prop_counts{};
+std::array<bool, MaxNodes> has_req_props{};
+const size_t base_edge_count = edges.size();
+for (size_t e = 0; e < base_edge_count; ++e) {
+    if (std::get<2>(edges[e]) == EDGE_KIND_PROPERTIES) {
+        size_t src = std::get<0>(edges[e]);
+        size_t dst = std::get<1>(edges[e]);
+        if (std::get<1>(vertices[dst]).is_required) {
+            has_req_props[src] = true;
+        } else {
+            opt_prop_counts[src]++;
+        }
+    }
+}
+
+// Materialize GBNF_PROPERTY_SLICE under #0 for objects with > 8 all-optional properties
+for (size_t e = 0; e < base_edge_count; ++e) {
+    if (std::get<2>(edges[e]) == EDGE_KIND_PROPERTIES) {
+        size_t src = std::get<0>(edges[e]);
+        size_t dst = std::get<1>(edges[e]);
+        if (!has_req_props[src] && opt_prop_counts[src] > 8 && !std::get<1>(vertices[dst]).is_required) {
+            size_t synth_id = vertices.size();
+            const auto& prop_obj = std::get<1>(vertices[dst]);
+
+            vertices.emplace(synth_id, jobject{
+                .obj_type = GBNF_PROPERTY_SLICE,
+                .context = MODE_DATAKEY,
+                .id = synth_id,
+                .parent_id = 0,
+                .key = prop_obj.key,
+                .value = prop_obj.value,
+                .is_ref = prop_obj.is_ref,
+                .additional_properties = prop_obj.additional_properties,
+                .additional_items = prop_obj.additional_items,
+                .type_mask = prop_obj.type_mask,
+                .pattern = prop_obj.pattern,
+                .format = prop_obj.format,
+                .const_value = prop_obj.const_value,
+                .enum_rule = prop_obj.enum_rule,
+                .rule_id = dst,
+                .is_array = prop_obj.is_array,
+                .is_sliced = prop_obj.is_sliced,
+                .enum_count = prop_obj.enum_count
+            });
+            edges.emplace(0, synth_id, EDGE_KIND_DEFINITIONS, MODE_SCHEMA);
+
+            std::get<1>(vertices[dst]).is_sliced = true;
+            // Forward outgoing edges of `dst` (e.g. `workspaces` -> `items`, `scripts` -> `additionalProperties`)
+            for (size_t sub = 0; sub < base_edge_count; ++sub) {
+                if (std::get<0>(edges[sub]) == dst) {
+                    edges.emplace(synth_id, std::get<1>(edges[sub]), std::get<2>(edges[sub]), std::get<3>(edges[sub]));
+                }
+            }
+        }
+    }
+}
 
     const size_t initial_edge_count = edges.size();
     for (size_t e = 0; e < initial_edge_count; ++e) {
@@ -1352,773 +1415,9 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
 )";
                 return emitter.out;                
             }
-//             // 1. Storage bounds matching your structural limits
-//             std::array<size_t, MaxNodes> edge_start_idx{};
-//             size_t sum = 0;
-//             for (size_t i = 0; i < vertices.size(); ++i) {
-//                 edge_start_idx[i] = sum;
-//                 sum += child_counts[i];
-//             }
-
-//             std::array<cairns::fixed_accumulator<4096>, TotalRuleSlots> vertex_rules{};
-//             traverse_gbnf_graph(vertices, edges, edge_start_idx, ref_table, child_counts, rule_symbol_names, vertex_rules, tail_features);
-//             // cairns::fixed_accumulator<65536> gbnfAcc{};
-//             gbnfAcc.append("# --- METAPHRASED LLAMA COMPATIBLE GBNF GRAMMAR ---\n");
-//             gbnfAcc.append("# Generated automatically from source JSON Schema definitions\n\n");
-
-//             for (size_t idx = 0; idx < MaxNodes; idx++) {
-//                 if (!rule_symbol_names[idx].empty()) {
-//                     gbnfAcc.append("#By symbol: ");
-//                     gbnfAcc.append_int(idx);
-//                     gbnfAcc.append(" ::= ");
-//                     gbnfAcc.append(rule_symbol_names[idx]);
-//                     gbnfAcc.append("\n");
-//                 }
-//             }
-            
-//             // 2. Linear Sweep to attach names and merge all compiled vertex rules
-//             for (size_t idx = 0; idx < TotalRuleSlots; ++idx) {
-//                 if (vertex_rules[idx].size() > 0) {
-                    
-//                     // --- STEP A: STAMP OUT THE SYNTHETIC OR BASE RULE NAME ---
-//                     if (idx >= MaxNodes * 2) {
-//                         // Zone 3: Synthetic Array Item Sub-Blocks
-//                         gbnfAcc.append("item-block-");
-//                         gbnfAcc.append_int(idx);
-//                     } 
-//                     else if (idx >= MaxNodes) {
-//                         size_t edge_idx = idx - MaxNodes;
-//                         // Pure, zero-allocation architectural lookup
-//                         if (std::get<2>(edges[edge_idx]) == EDGE_KIND_PATTERN_PROPERTIES) {
-//                             gbnfAcc.append("pattern-key-");
-//                         } else {
-//                             gbnfAcc.append("property-slice-");
-//                         }
-//                         gbnfAcc.append_int(idx);
-//                     } 
-//                     else {
-//                         // Zone 1: Core Schema Nodes (Pure non-recursive pointer mapping)
-//                         /*if (idx == 0) {
-//                             gbnfAcc.append("root"); // Forces rule index 0 to act as the mandatory GBNF root entry
-//                         } 
-//                         else */if (!rule_symbol_names[idx].empty()) {
-//                             gbnfAcc.append(rule_symbol_names[idx]); 
-//                         } else {
-//                             gbnfAcc.append("branch-");
-//                             gbnfAcc.append_int(idx);
-//                         }
-//                     }
-
-//                     // --- STEP B: STITCH THE PRODUCTION SYMBOL AND APPEND THE VALUE BUFFER ---
-//                     gbnfAcc.append(" ::= ");
-//                     gbnfAcc.append(vertex_rules[idx].view());
-//                     gbnfAcc.append("\n");
-//                 }
-//             }
-
-
-//             if(tail_features.needs_email)gbnfAcc.append(R"(format-email ::= "\"" [a-zA-Z0-9._%+-]+ "@" [a-zA-Z0-9.-]+ "." [a-zA-Z]{2,} "\""
-// )");
-//             if(tail_features.needs_uri)gbnfAcc.append(R"(format-uri ::= "\"" "https://" [a-zA-Z0-9./?=&_-]+ "\""
-// )");
-//             if(tail_features.needs_date_time)gbnfAcc.append(R"(format-date-time ::= "\"" [0-9]{4} "-" [0-9]{2} "-" [0-9]{2} "T" [0-9]{2} ":" [0-9]{2} ":" [0-9]{2} "Z" "\""
-// )");
-
-//             gbnfAcc.append(R"(
-// # --- Fundamental JSON Primitive & Structural Types ---
-// ws ::= [ \t\n\r]*
-// string ::= "\"" [^"\\]* "\""
-// number ::= [0-9]+ ("." [0-9]+)?
-// integer ::= [0-9]+
-// boolean ::= "true" | "false"
-// null ::= "null"
-
-// # --- Generic JSON Schema Structural Fallbacks ---
-// value  ::= object | array | string | number | boolean | null
-// object ::= "{" ws ( string ws ":" ws value ( ws "," ws string ws ":" ws value )* ws )? "}"
-// array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
-// )");
-
-//             return cairns::fixed_string<AccumulatorSize>(gbnfAcc.data(), gbnfAcc.size());
         }
 
     private:
-        // template<size_t VCapacity, size_t ECapacity>
-        // constexpr void traverse_gbnf_graph(
-        //     const cairns::fixed_stack<std::tuple<size_t, jobject>, VCapacity>& vertices,
-        //     const cairns::fixed_stack<std::tuple<size_t, size_t, EDGE_KIND, SCHEMA_CONTEXT>, ECapacity>& edges,
-        //     const std::array<size_t, VCapacity>& edge_start_idx,
-        //     cairns::fixed_map<std::u8string_view, size_t, VCapacity>& ref_table,
-        //     std::array<size_t, VCapacity>& child_counts,
-        //     std::array<std::u8string_view, MaxNodes>& rule_symbol_names,
-        //     std::array<cairns::fixed_accumulator<4096>, TotalRuleSlots>& vertex_rules, GBNFTailFeatures& tail_features
-        // ) {
-        //     if (vertices.size() <= 1) return;
-        //     // 1. Explicit visitor stack replacing runtime/compiler call recursion
-        //     cairns::fixed_stack<DFSState, 128> traversal_stack;
-            
-        //     // 2. Visited map to guard against recursive schema definitions ($ref cycles)
-        //     std::array<bool, VCapacity> visited{};
-        //     visited.fill(false);
-
-        //     // Push root vertex (assumed to be index 0)
-        //     traversal_stack.push(DFSState{0, 0, 0});
-        //     visited[0] = true;
-
-        //     size_t offset_edge_idx=0;
-        //     size_t highest_vertex_id=0;
-        //     size_t root_index=0;
-        //     while (!traversal_stack.empty()) {
-        //         auto& state = traversal_stack.back();
-        //         size_t u = state.vertex_id;
-        //         const auto& u_obj = std::get<1>(vertices[u]);
-        //         size_t active_slot = state.target_rule_slot;
-        //         size_t current_idx = active_slot;
-
-        //         if(u_obj.obj_type==JSON_ROOT){
-        //             if (!visited[u]) {
-        //             visited[u] = true;
-        //             }
-        //             if(root_index >= child_counts[u])break;
-        //             size_t next_edge = edge_start_idx[u] + root_index;
-                    
-        //             size_t v = std::get<1>(edges[next_edge]);
-        //             traversal_stack.push(DFSState{v, 0, current_idx});
-        //             offset_edge_idx=0;
-        //             root_index++;
-        //             continue;
-        //         }
-        //         if(u_obj.obj_type==JSON_OBJECT && u==0 && child_counts[u]==1 && std::get<1>(vertices[std::get<1>(edges[edge_start_idx[u]])]).key==u8"type"){
-        //             vertex_rules[active_slot].append("\"{\" ws ( string ws \":\" ws value ( ws \",\" ws string ws \":\" ws value )* )? \"}\"\n");
-        //             if (!visited[u]) {
-        //             visited[u] = true;
-        //             }
-        //             traversal_stack.pop();
-        //             break;
-        //         }
-                
-        //         if(is_schema_keyword(u_obj.key) && child_counts[u]==0){
-        //             if (!visited[u] && !is_keyword_implemented(u_obj.key)) {
-        //             }
-        //             if (!visited[u]) {
-        //             visited[u] = true;
-        //             }
-        //             traversal_stack.pop();
-        //             offset_edge_idx=0;
-        //         }
-        //         else{
-        //         std::u8string_view rootType = findType(u, child_counts, vertices, edges, edge_start_idx);
-        //         std::u8string_view rootItems = findItems(u, child_counts, vertices, edges, edge_start_idx, ref_table, rule_symbol_names);
-        //         // 1. Declare the rule name on entry
-        //         if (state.current_edge_idx == 0 && child_counts[u]>0) {
-        //             // vertex_rules[active_slot].append(u_obj.key);
-        //             // if(u_obj.key.empty()){
-        //             //     vertex_rules[active_slot].append("-branch-");
-        //             //     emit_size_t_as_string(vertex_rules[active_slot], u);
-        //             //     vertex_rules[active_slot].append("-rule");
-        //             // }
-        //             // vertex_rules[active_slot].append(" ::= ");
-        //             if (u_obj.obj_type == JSON_OBJECT && rootType==u8"object")vertex_rules[active_slot].append("\"{\" ws ");
-        //             else if (u_obj.obj_type == JSON_OBJECT && rootType==u8"array"){
-        //                 vertex_rules[active_slot].append("\"[\" ws ");
-        //                 if(!rootItems.empty()){
-        //                     size_t next_edge = edge_start_idx[u] + 0;
-        //                     size_t v = std::get<1>(edges[next_edge]);
-        //                     const auto& v_obj = std::get<1>(vertices[v]);
-        //                     if(!visited[v]){
-        //                     current_idx = (MaxNodes * 2) + next_edge;
-        //                     vertex_rules[active_slot].append(" item-block-");
-        //                     vertex_rules[active_slot].append_int(current_idx);
-        //                     vertex_rules[active_slot].append(" ( ws \",\" ws item-block-");
-        //                     vertex_rules[active_slot].append_int(current_idx);
-        //                     vertex_rules[active_slot].append(" )* ");
-        //                     // vertex_rules[items_idx].append("item-block-");
-        //                     // vertex_rules[items_idx].append_int(items_idx);
-        //                     // vertex_rules[items_idx].append(" ::= ");
-        //                     // traversal_stack.push(DFSState{v, 0, current_idx});
-        //                     // offset_edge_idx=0;
-        //                     // visited[v]=true;
-        //                     //continue;
-        //                     active_slot=current_idx;
-        //                     // vertex_rules[active_slot].append("# start item array");
-        //                     // vertex_rules[active_slot].append_int(current_idx);
-        //                     // vertex_rules[active_slot].append(" ");
-        //                     // vertex_rules[active_slot].append_int(child_counts[u]);
-        //                     // vertex_rules[active_slot].append("\n");
-        //                     }
-        //                 }
-        //             }
-        //         }
-
-        //         cairns::fixed_stack<std::u8string_view, 128> required_stack;
-        //         findRequiredArray(u, child_counts, vertices, edges, edge_start_idx, required_stack);
-        //         std::array<property_sort_entry, 64> prop_pipeline{};
-        //         size_t actual_prop_count = 0;
-
-        //         for (size_t i = 0; i < child_counts[u]; ++i) {
-        //             size_t next_edge = edge_start_idx[u] + i;
-                    
-        //             if (std::get<2>(edges[next_edge]) == EDGE_KIND_PROPERTIES &&!visited[std::get<1>(edges[next_edge])]) {
-        //                 size_t v = std::get<1>(edges[next_edge]);
-        //                 if(!visited[v]){
-        //                 bool required = required_stack.anyOf(std::get<1>(vertices[v]).key);
-                        
-        //                 prop_pipeline[actual_prop_count++] = property_sort_entry{
-        //                     .edge_idx = next_edge,
-        //                     .v_node = v,
-        //                     .is_required = required
-        //                 };
-        //             }
-        //             }
-        //         }
-        //         std::stable_partition(prop_pipeline.begin(), prop_pipeline.begin() + actual_prop_count,
-        //             [](const property_sort_entry& entry) {
-        //                 return entry.is_required; // Required elements move to the front
-        //             });
-
-        //         bool is_first_field = true;
-
-        //         // if(!rootItems.empty()){
-        //         //     vertex_rules[active_slot].append("# actual_prop_count ");
-        //         //     vertex_rules[active_slot].append_int(actual_prop_count);
-        //         //     vertex_rules[active_slot].append(" ");
-        //         //     vertex_rules[active_slot].append(rootItems);
-        //         //     vertex_rules[active_slot].append(" ");
-        //         //     vertex_rules[active_slot].append(rootType);
-        //         //     vertex_rules[active_slot].append(" ");
-        //         //     vertex_rules[active_slot].append(u_obj.key);
-        //         //     vertex_rules[active_slot].append(" ");
-        //         //     vertex_rules[active_slot].append_int(child_counts[u]);
-        //         //     vertex_rules[active_slot].append("\n");
-        //         // }
-        //         for (size_t i = 0; i < actual_prop_count; ++i) {
-        //             const auto& entry = prop_pipeline[i];
-        //             auto v = entry.v_node;
-        //             const auto& v_obj = std::get<1>(vertices[entry.v_node]);
-
-        //             if(size_t* r=nullptr; (r = ref_table.find(v_obj.value))!=nullptr){
-        //                 const auto& r_obj=std::get<1>(vertices[*r]);
-        //                 if(entry.is_required){
-        //                     vertex_rules[active_slot].append_property_assignment(v_obj.key);
-        //                     vertex_rules[active_slot].append(r_obj.value);
-        //                 }
-        //                 else{
-        //                     vertex_rules[active_slot].append(" ( ");
-        //                     vertex_rules[active_slot].append_property_assignment(v_obj.key);
-        //                      vertex_rules[active_slot].append(r_obj.value);
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(" )? ");
-        //                 }
-        //                 vertex_rules[active_slot].append(" ws ");
-        //                 // rule_symbol_names[*r] = v_obj.key;
-        //                 visited[v]=true;
-
-        //             }
-        //             else if(std::get<2>(edges[entry.edge_idx]) == EDGE_KIND_PROPERTIES){
-        //                 // cairns::fixed_stack<std::u8string_view, 128> required_stack;
-        //                 // findRequiredArray(u, child_counts, vertices, edges, edge_start_idx, required_stack);
-        //                 size_t inner_edge = edge_start_idx[v] + 0;
-        //                 size_t w = std::get<1>(edges[inner_edge]);
-        //                 const auto& w_obj = std::get<1>(vertices[w]);
-        //                 if(highest_vertex_id<=w)highest_vertex_id=w+1;
-        //                 std::u8string_view type = findType(v, child_counts, vertices, edges, edge_start_idx);
-        //                 std::u8string_view constant = find(u8"const", EDGE_KIND_CONST, v, child_counts, vertices, edges, edge_start_idx, ref_table, rule_symbol_names);
-        //                 std::u8string_view format = find(u8"format", EDGE_KIND_FORMAT, v, child_counts, vertices, edges, edge_start_idx, ref_table, rule_symbol_names);
-        //                 std::u8string_view pattern = find(u8"pattern", EDGE_KIND_PATTERN, v, child_counts, vertices, edges, edge_start_idx, ref_table, rule_symbol_names);
-        //                 std::u8string_view defaultValue = find(u8"default", EDGE_KIND_DEFAULT, v, child_counts, vertices, edges, edge_start_idx, ref_table, rule_symbol_names);
-        //                 std::u8string_view&& items = findItems(v, child_counts, vertices, edges, edge_start_idx, ref_table, rule_symbol_names);
-        //                 std::u8string_view&& additionalProperties = findAdditionalProperties(v, child_counts, vertices, edges, edge_start_idx, ref_table, rule_symbol_names);
-        //                 cairns::fixed_stack<std::u8string_view, 128> enumerated_array;
-        //                 findEnumerationArray(v, child_counts, vertices, edges, edge_start_idx, enumerated_array);
-        //                 cairns::fixed_stack<std::u8string_view, 128> prefix_items_array;
-        //                 findPrefixItemsArray(v, child_counts, vertices, edges, edge_start_idx, prefix_items_array);
-        //                 size_t synthetic_idx = (rootItems.empty())? MaxNodes + entry.edge_idx : active_slot;
-        //                 /*if(size_t* r=nullptr; (r = ref_table.find(w_obj.value)) && std::get<2>(edges[inner_edge]) == EDGE_KIND_REF && false){
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(" ( ");
-        //                     if(!type.empty()){
-        //                     if (!is_first_field) vertex_rules[active_slot].append(" ws \",\" ws ");
-        //                     vertex_rules[active_slot].append_property_assignment(v_obj.key);
-        //                     is_first_field = false;
-        //                     }
-
-        //                     if (!is_first_field) vertex_rules[active_slot].append(" ws \",\" ws ");
-        //                     vertex_rules[active_slot].append_property_assignment(v_obj.key);
-        //                     vertex_rules[active_slot].append(std::get<1>(vertices[*r]).key);
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(")?");
-        //                     visited[v]=true;
-        //                     visited[w]=true;
-        //                     // rule_symbol_names[*r]=w_obj.value;
-        //                     is_first_field = false;
-        //                 }
-        //                 else*/ if(!constant.empty() && !type.empty()){
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(" ( ");
-        //                     if(!type.empty()){
-        //                     if (!is_first_field) vertex_rules[active_slot].append(" ws \",\" ws ");
-        //                     vertex_rules[active_slot].append_property_assignment(v_obj.key);
-        //                     is_first_field = false;
-        //                     }
-
-        //                     vertex_rules[active_slot].append("\"\\\"");
-        //                     vertex_rules[active_slot].append(constant);
-        //                     vertex_rules[active_slot].append("\\\"\"");
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(")?");
-        //                     // visited[w]=true;
-        //                     visited[v]=true;
-        //                     is_first_field = false;
-        //                 }
-        //                 else if(!format.empty() && !type.empty()){
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(" ( ");
-        //                     if(!type.empty()){
-        //                     if (!is_first_field) vertex_rules[active_slot].append(" ws \",\" ws ");
-        //                     vertex_rules[active_slot].append_property_assignment(v_obj.key);
-        //                     is_first_field = false;
-        //                     }
-
-        //                     if(format==u8"email"){
-        //                         vertex_rules[active_slot].append(u8"format-email");
-        //                        tail_features.needs_email=true;
-        //                     }
-        //                     else if(format==u8"uri"){
-        //                         vertex_rules[active_slot].append(u8"format-uri");
-        //                        tail_features.needs_uri=true;
-        //                     }
-        //                     else if(format==u8"date-time"){
-        //                         vertex_rules[active_slot].append(u8"format-date-time");
-        //                        tail_features.needs_date_time=true;
-        //                     }
-        //                     // (type==u8"string") ? vertex_rules[active_slot].append("\\\"\"") : vertex_rules[active_slot].append("\"");
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(")?");
-        //                     // visited[w]=true;
-        //                     visited[v]=true;
-        //                     is_first_field = false;
-        //                 }
-        //                 else if(!pattern.empty() && !type.empty()){
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(" ( ");
-        //                     if(!type.empty()){
-        //                         if (!is_first_field) vertex_rules[active_slot].append(" ws \",\" ws ");
-        //                         vertex_rules[active_slot].append_property_assignment(v_obj.key);
-        //                         is_first_field = false;
-        //                     }
-
-        //                     vertex_rules[active_slot].append_regex_as_quoted_gbnf(pattern);
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(")?");
-        //                 }
-        //                 else if(!defaultValue.empty() && !type.empty()){
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(" ( ");
-        //                     if(!type.empty()){
-        //                     if (!is_first_field) vertex_rules[active_slot].append(" ws \",\" ws ");
-        //                     vertex_rules[active_slot].append_property_assignment(v_obj.key);
-        //                     is_first_field = false;
-        //                     }
-
-        //                     // if (!is_first_field) vertex_rules[active_slot].append(" ws \",\" ws ");
-        //                     (type==u8"string") ? vertex_rules[active_slot].append("\"\\\"") : vertex_rules[active_slot].append("\"");
-        //                     vertex_rules[active_slot].append(defaultValue);
-        //                     (type==u8"string") ? vertex_rules[active_slot].append("\\\"\"") : vertex_rules[active_slot].append("\"");
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(")?");
-        //                     // visited[w]=true;
-        //                     visited[v]=true;
-        //                     is_first_field = false;
-        //                 }
-        //                 else if(!items.empty() && type==u8"array"){
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(" ( ");
-        //                     if(!type.empty()){
-        //                         if (!is_first_field) vertex_rules[active_slot].append(" ws \",\" ws ");
-        //                         vertex_rules[active_slot].append_property_assignment(v_obj.key);
-        //                         is_first_field = false;
-        //                     }
-
-        //                     vertex_rules[active_slot].append(" \"[\" ws ");
-        //                     vertex_rules[active_slot].append(items);
-        //                     vertex_rules[active_slot].append(" ( ws \",\" ws ");
-        //                     vertex_rules[active_slot].append(items);
-        //                     // vertex_rules[active_slot].append(" ws ");
-        //                     vertex_rules[active_slot].append(" ws )* \"]\"");
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(")?");
-        //                     visited[w]=true;
-        //                     visited[v]=true;
-        //                 }
-        //                 else if(prefix_items_array.size()>0){
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(" ( ");
-        //                     if(!type.empty()){
-        //                     if (!is_first_field) vertex_rules[active_slot].append(" ws \",\" ws ");
-        //                     vertex_rules[active_slot].append_property_assignment(v_obj.key);
-        //                     is_first_field = false;
-        //                     }
-        //                     vertex_rules[active_slot].append_synthetic_slice_ref(synthetic_idx);
-        //                     // vertex_rules[synthetic_idx].append_synthetic_slice_ref(synthetic_idx);
-        //                     // vertex_rules[synthetic_idx].append(" ::= ");
-        //                     vertex_rules[synthetic_idx].append("\"[\" ws (");
-        //                     vertex_rules[synthetic_idx].append("\"[\" ");
-        //                     for(size_t piCount=0;piCount<prefix_items_array.size();piCount++){
-        //                         if(piCount>0){
-        //                             vertex_rules[synthetic_idx].append("\",\" ");
-        //                         }
-        //                         vertex_rules[synthetic_idx].append(" ws ");
-        //                         vertex_rules[synthetic_idx].append(prefix_items_array[piCount]);
-        //                         vertex_rules[synthetic_idx].append(" ws ");
-        //                     }
-        //                     vertex_rules[synthetic_idx].append("\"]\" ");
-        //                     vertex_rules[synthetic_idx].append(" ( ws \",\" ws ");
-        //                     vertex_rules[synthetic_idx].append("\"[\" ");
-        //                     for(size_t piCount=0;piCount<prefix_items_array.size();piCount++){
-        //                         if(piCount>0){
-        //                             vertex_rules[synthetic_idx].append("\",\" ");
-        //                         }
-        //                         vertex_rules[synthetic_idx].append(" ws ");
-        //                         vertex_rules[synthetic_idx].append(prefix_items_array[piCount]);
-        //                         vertex_rules[synthetic_idx].append(" ws ");
-        //                     }
-        //                     vertex_rules[synthetic_idx].append("\"]\")*)? ws \"]\" ");
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(")?");
-        //                     visited[w]=true;
-        //                     visited[v]=true;
-        //                 }
-        //                 else if(enumerated_array.size()>0){
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(" ( ");
-        //                     if(!type.empty()){
-        //                         if (!is_first_field) vertex_rules[active_slot].append(" ws \",\" ws ");
-        //                         vertex_rules[active_slot].append_property_assignment(v_obj.key);
-        //                         is_first_field = false;
-        //                     }
-
-        //                     vertex_rules[active_slot].append_synthetic_slice_ref(synthetic_idx);
-        //                     // vertex_rules[synthetic_idx].append_synthetic_slice_ref(synthetic_idx);
-        //                     // vertex_rules[synthetic_idx].append(" ::= ");
-        //                     vertex_rules[synthetic_idx].append(" (");
-        //                     for(size_t eCount=0;eCount<enumerated_array.size();eCount++){
-        //                         if(eCount>0){
-        //                             vertex_rules[synthetic_idx].append(" |");
-        //                         }
-        //                         vertex_rules[synthetic_idx].append(" ");
-        //                         if(type==u8"string")vertex_rules[synthetic_idx].append("\"\\\"");
-        //                         vertex_rules[synthetic_idx].append(enumerated_array[eCount]);
-        //                         if(type==u8"string")vertex_rules[synthetic_idx].append("\\\"\"");
-        //                         vertex_rules[synthetic_idx].append(" ");
-        //                     }
-        //                     vertex_rules[synthetic_idx].append(")");
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(")?");
-        //                     visited[w]=true;
-        //                     visited[v]=true;
-        //                 }
-        //                 else if(!additionalProperties.empty() && type==u8"object"){
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(" ( ");
-        //                     if(!type.empty()){
-        //                         if (!is_first_field) vertex_rules[active_slot].append(" ws \",\" ws ");
-        //                         vertex_rules[active_slot].append_property_assignment(v_obj.key);
-        //                         is_first_field = false;
-        //                     }
-        //                     vertex_rules[active_slot].append_synthetic_slice_ref(synthetic_idx);
-        //                     // vertex_rules[synthetic_idx].append_synthetic_slice_ref(synthetic_idx);
-        //                     // vertex_rules[synthetic_idx].append(" ::= ");
-        //                     vertex_rules[synthetic_idx].append(" \"{\" ws ( string ws \":\" ws ");
-        //                     vertex_rules[synthetic_idx].append(additionalProperties);
-        //                     vertex_rules[synthetic_idx].append(" ( ws \",\" ws string ws \":\" ws ");
-        //                     vertex_rules[synthetic_idx].append(additionalProperties);
-        //                     vertex_rules[synthetic_idx].append(" )* ws )? \"}\"\n");
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(" )?");
-        //                     visited[w]=true;
-        //                     visited[v]=true;
-        //                 }
-        //                 else if(std::get<2>(edges[inner_edge])==EDGE_KIND_ONEOF){
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(" ( ");
-        //                     if(!type.empty()){
-        //                     if (!is_first_field) vertex_rules[active_slot].append(" ws \",\" ws ");
-        //                     vertex_rules[active_slot].append_property_assignment(v_obj.key);
-        //                     is_first_field = false;
-        //                     }
-
-        //                     vertex_rules[active_slot].append_property_assignment(v_obj.key);
-        //                     vertex_rules[active_slot].append("(");
-        //                     for(size_t v_edge_idx=0;v_edge_idx<child_counts[v];v_edge_idx++){
-        //                         if(v_edge_idx>0){
-        //                             vertex_rules[active_slot].append(" |");
-        //                         }
-        //                         vertex_rules[active_slot].append(" ");
-        //                         size_t inner_v_edge = edge_start_idx[v] + v_edge_idx;
-        //                         size_t w = std::get<1>(edges[inner_v_edge]);
-        //                         size_t inner_x_edge = edge_start_idx[w];
-        //                         size_t x = std::get<1>(edges[inner_x_edge]);
-        //                         const auto& x_obj = std::get<1>(vertices[x]);
-        //                         if(size_t* r=nullptr; (r = ref_table.find(x_obj.value)) && std::get<2>(edges[inner_v_edge]) == EDGE_KIND_REF && false){
-        //                             vertex_rules[active_slot].append(std::get<1>(vertices[*r]).key);
-        //                             // rule_symbol_names[*r] = x_obj.value;
-        //                         }
-        //                         else
-        //                             vertex_rules[active_slot].append(x_obj.value);
-        //                         vertex_rules[active_slot].append(" ");
-        //                         visited[x]=true;
-        //                     }
-        //                     vertex_rules[active_slot].append(") ");
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(")?");
-        //                     visited[w]=true;
-        //                     visited[v]=true;
-        //                 }
-        //                 else {
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(" ( ");
-        //                     if(!type.empty()){
-        //                     if (!is_first_field) vertex_rules[active_slot].append(" ws \",\" ws ");
-        //                     vertex_rules[active_slot].append_property_assignment(v_obj.key);
-        //                     is_first_field = false;
-        //                     }
-
-        //                     vertex_rules[active_slot].append(w_obj.value);
-        //                     if(!entry.is_required)vertex_rules[active_slot].append(")?");
-        //                 }
-        //                 if(!type.empty()){
-        //                     visited[w]=true;
-        //                     visited[v]=true;
-        //                 }
-        //                 current_idx = synthetic_idx;
-        //                 required_stack.clear();
-        //             }
-        //         }
-
-        //         // 2. Linear traversal over mapped edges
-        //         if (state.current_edge_idx < child_counts[u]) {
-        //             size_t next_edge = edge_start_idx[u] + state.current_edge_idx;
-        //             size_t v = std::get<1>(edges[next_edge]);
-        //             const auto& v_obj = std::get<1>(vertices[v]);
-        //             if(highest_vertex_id<=v)highest_vertex_id=v+1;
-
-        //             // if(v_obj.key==u8"$ref"){
-        //             //     vertex_rules[active_slot].append("#$ref ");
-        //             //     vertex_rules[active_slot].append(std::to_string(child_counts[v]));
-        //             //     size_t inner_edge = edge_start_idx[v] + 0;
-        //             //     size_t w = std::get<1>(edges[inner_edge]);
-        //             //     const auto& w_obj = std::get<1>(vertices[w]);
-        //             //     vertex_rules[active_slot].append(" ");
-        //             //     vertex_rules[active_slot].append(std::to_string(std::get<2>(edges[inner_edge])));
-        //             //     vertex_rules[active_slot].append(" ");
-        //             //     vertex_rules[active_slot].append(w_obj.key);
-        //             //     vertex_rules[active_slot].append(" ");
-        //             //     vertex_rules[active_slot].append(std::to_string(v_obj.resolved_target_idx));
-        //             //     vertex_rules[active_slot].append(" ");
-        //             //     vertex_rules[active_slot].append(std::to_string(child_counts[w]));
-        //             //     vertex_rules[active_slot].append(" ");
-        //             //     vertex_rules[active_slot].append(std::to_string(v_obj.parent_id));
-        //             //     vertex_rules[active_slot].append(" ");
-        //             //     vertex_rules[active_slot].append(std::to_string(v_obj.id));
-        //             //     vertex_rules[active_slot].append(" ");
-        //             // }
-        //             std::u8string_view choiceDelimiter = (std::get<2>(edges[next_edge]) == EDGE_KIND_ONEOF) ? u8" | " : u8" \",\" ";
-        //             if(visited[v]){
-
-        //             }
-        //             // else if(size_t* r=nullptr; (r= ref_table.find(v_obj.value)) && std::get<2>(edges[next_edge]) == EDGE_KIND_REF && false){
-        //             //     const auto& r_obj=std::get<1>(vertices[*r]);
-        //             //     if (state.current_edge_idx > offset_edge_idx) vertex_rules[active_slot].append(choiceDelimiter);
-        //             //     vertex_rules[active_slot].append_property_assignment(v_obj.key);
-        //             //     vertex_rules[active_slot].append(r_obj.key);
-        //             //     vertex_rules[active_slot].append(" ws ");
-        //             //     // rule_symbol_names[*r] = v_obj.value;
-        //             //     visited[v]=true;
-
-        //             // }
-        //             // else if(std::get<2>(edges[next_edge]) == EDGE_KIND_DEFINITIONS){
-        //             //     // vertex_rules[active_slot].append("\n# definitions syntax sugar\n");
-        //             //     // rule_symbol_names[u] = u_obj.key;
-        //             //     rule_symbol_names[std::get<1>(edges[next_edge])] = std::get<1>(vertices[v_obj.resolved_target_idx]).key;
-        //             //     visited[v]=true;
-        //             // }
-        //             // else if(v_obj.resolved_target_idx>0){
-        //             //     // vertex_rules[active_slot].append("\n# reference syntax sugar\n");
-        //             //     if (state.current_edge_idx > offset_edge_idx) vertex_rules[active_slot].append(choiceDelimiter);
-        //             //     vertex_rules[active_slot].append_property_assignment(v_obj.key);
-        //             //     vertex_rules[active_slot].append(std::get<1>(vertices[v_obj.resolved_target_idx]).key);
-        //             //     visited[v]=true;
-        //             //     rule_symbol_names[v_obj.resolved_target_idx]=std::get<1>(vertices[v_obj.resolved_target_idx]).key;
-        //             // }
-        //             else if(std::get<2>(edges[next_edge]) == EDGE_KIND_REQUIRED || std::get<2>(edges[next_edge]) == EDGE_KIND_REF || std::get<2>(edges[next_edge]) == EDGE_KIND_ADDITIONAL_PROPERTIES){
-        //                 visited[v]=true;
-
-        //             }
-        //             else if(std::get<2>(edges[next_edge]) == EDGE_KIND_CONST){
-        //                 vertex_rules[active_slot].append_property_assignment(v_obj.value);
-        //                 visited[v]=true;
-        //             }
-        //             else if(std::get<2>(edges[next_edge]) == EDGE_KIND_TYPE){
-        //                 vertex_rules[active_slot].append(v_obj.value);
-        //                 visited[v]=true;
-        //             }
-        //             else if(std::get<2>(edges[next_edge]) == EDGE_KIND_ONEOF){
-        //                 if(state.current_edge_idx > 0) vertex_rules[active_slot].append(" | ");
-        //                 // vertex_rules[active_slot].append("\n# oneOf impl here\n");
-                        
-        //                 vertex_rules[active_slot].append(v_obj.key);
-        //                 // vertex_rules[v].append(v_obj.key);
-        //                 if(v_obj.key.empty()){
-        //                     vertex_rules[active_slot].append("branch-");
-        //                     vertex_rules[active_slot].append_int(v);
-        //                     // vertex_rules[active_slot].append("-rule ");
-        //                     // vertex_rules[v].append("-branch-");
-        //                     // emit_size_t_as_string(vertex_rules[v], v);
-        //                     // vertex_rules[v].append("-rule ::= ");
-        //                 }
-                        
-        //                 //visited[v]=true;
-
-        //             }
-        //             else if(std::get<2>(edges[next_edge]) == EDGE_KIND_ANYOF){
-        //                 if(state.current_edge_idx > 0) vertex_rules[active_slot].append(" | ");
-        //                 // vertex_rules[active_slot].append("\n# oneOf impl here\n");
-                        
-        //                 vertex_rules[active_slot].append(v_obj.key);
-        //                 // vertex_rules[v].append(v_obj.key);
-        //                 if(v_obj.key.empty()){
-        //                     vertex_rules[active_slot].append("branch-");
-        //                     vertex_rules[active_slot].append_int(v);
-        //                     // vertex_rules[active_slot].append("-rule ");
-        //                     // vertex_rules[v].append("-branch-");
-        //                     // emit_size_t_as_string(vertex_rules[v], v);
-        //                     // vertex_rules[v].append("-rule ::= ");
-        //                 }
-                        
-        //                 //visited[v]=true;
-
-        //             }
-        //             // else if(std::get<2>(edges[next_edge]) == EDGE_KIND_ITEMS){
-        //             //     // std::u8string_view type = findType(v, child_counts, vertices, edges, edge_start_idx);
-        //             //     // if (state.current_edge_idx > offset_edge_idx) vertex_rules[active_slot].append(choiceDelimiter);
-        //             //     // if(type==u8"object")vertex_rules[active_slot].append("{ ");
-        //             //     // else if(type==u8"array")vertex_rules[active_slot].append("[ ");
-
-        //             //     // if(type==u8"object")vertex_rules[active_slot].append("} ");
-        //             //     // else if(type==u8"array")vertex_rules[active_slot].append("] ");
-        //             //     current_idx = MaxNodes * 2 + next_edge;
-        //             //     visited[v]=true;
-        //             // }
-        //             // else if(std::get<2>(edges[next_edge]) == EDGE_KIND_PROPERTIES && v_obj.resolved_target_idx==0){
-        //             // }
-        //             else if(std::get<2>(edges[next_edge]) == EDGE_KIND_PATTERN_PROPERTIES){
-        //                 size_t inner_edge = edge_start_idx[v] + 0;
-        //                 size_t w = std::get<1>(edges[inner_edge]);
-        //                 const auto& w_obj = std::get<1>(vertices[w]);
-        //                 if(highest_vertex_id<=w)highest_vertex_id=w+1;
-        //                 std::u8string_view type = findType(v, child_counts, vertices, edges, edge_start_idx);
-        //                 size_t pattern_key_idx = MaxNodes + next_edge;
-        //                 /*if(size_t* r=nullptr; (r = ref_table.find(w_obj.value)) && std::get<2>(edges[inner_edge]) == EDGE_KIND_REF && false){
-        //                     const auto& r_obj=std::get<1>(vertices[*r]);
-        //                     vertex_rules[active_slot].append(" ( ");
-        //                     vertex_rules[active_slot].append(r_obj.key);
-        //                     vertex_rules[active_slot].append("-");
-        //                     vertex_rules[active_slot].append_pattern_key_ref(pattern_key_idx);
-        //                     vertex_rules[active_slot].append(" ws \":\" ws ");
-        //                     vertex_rules[active_slot].append(r_obj.key);
-        //                     vertex_rules[active_slot].append(" ( ws \",\" ws -");
-        //                     vertex_rules[active_slot].append(r_obj.key);
-        //                     vertex_rules[active_slot].append("-");
-        //                     vertex_rules[active_slot].append_pattern_key_ref(pattern_key_idx);
-        //                     vertex_rules[active_slot].append(" ws \":\" ws ");
-        //                     vertex_rules[active_slot].append(r_obj.key);
-        //                     vertex_rules[active_slot].append(" )* )? ");
-        //                     // vertex_rules[pattern_key_idx].append(r_obj.key);
-        //                     // vertex_rules[pattern_key_idx].append("-");
-        //                     // vertex_rules[pattern_key_idx].append_pattern_key_ref(pattern_key_idx);
-        //                     // vertex_rules[pattern_key_idx].append(" ::= ");
-        //                     vertex_rules[pattern_key_idx].append_regex_as_quoted_gbnf(v_obj.key);
-        //                     // vertex_rules[pattern_key_idx].append("\n");
-        //                     // rule_symbol_names[*r]=w_obj.value;
-        //                 }
-        //                 else*/{
-        //                     vertex_rules[active_slot].append(" ( ");
-        //                     vertex_rules[active_slot].append_pattern_key_ref(pattern_key_idx);
-        //                     vertex_rules[active_slot].append(" ws \":\" ws ");
-        //                     vertex_rules[active_slot].append(type);
-        //                     vertex_rules[active_slot].append(" ( ws \",\" ws ");
-        //                     vertex_rules[active_slot].append_pattern_key_ref(pattern_key_idx);
-        //                     vertex_rules[active_slot].append(" ws \":\" ws ");
-        //                     vertex_rules[active_slot].append(type);
-        //                     vertex_rules[active_slot].append(" )* )? ");
-        //                     // vertex_rules[pattern_key_idx].append_pattern_key_ref(pattern_key_idx);
-        //                     // vertex_rules[pattern_key_idx].append(" ::= ");
-        //                     vertex_rules[pattern_key_idx].append_regex_as_quoted_gbnf(v_obj.key);
-        //                     // vertex_rules[pattern_key_idx].append("\n");
-        //                 }
-                        
-        //                 visited[v]=true;
-        //             }
-        //             else if(u_obj.obj_type==JSON_OBJECT && v_obj.key==u8"type"){
-        //                 offset_edge_idx++;
-        //                 // visited[v]=true;
-        //             }
-        //             else if(u_obj.obj_type==JSON_OBJECT && (v_obj.obj_type==JSON_STRING || v_obj.obj_type==JSON_NUMBER || v_obj.obj_type==JSON_BOOLEAN || v_obj.obj_type==JSON_NULL)){
-        //                 // vertex_rules[active_slot].append(" \"");
-        //                 vertex_rules[active_slot].append_quoted_escaped(getPrimitiveName(v_obj.obj_type));
-        //                 // vertex_rules[active_slot].append("\"");
-        //                 visited[v]=true;
-        //             } else if(child_counts[u]>0){
-        //                 if (state.current_edge_idx > offset_edge_idx) vertex_rules[active_slot].append(" ws \",\" ws ");
-        //                 // Emit normal sequential keys and reference links...
-        //                 vertex_rules[active_slot].append(" ws ");
-        //                 vertex_rules[active_slot].append(v_obj.key);
-        //                 if(v_obj.key.empty()){
-        //                     if(rootType==u8"array"){
-        //                         size_t items_idx = (MaxNodes * 2) + next_edge;
-        //                         vertex_rules[active_slot].append("item-block-");
-        //                         vertex_rules[active_slot].append_int(items_idx);
-        //                         // vertex_rules[active_slot].append("-rule");
-        //                     }
-        //                     else{
-        //                         vertex_rules[active_slot].append("branch-");
-        //                         vertex_rules[active_slot].append_int(v);
-        //                     }
-        //                 }
-        //                 else{
-        //                 //   vertex_rules[active_slot].append_property_assignment(v_obj.key);
-        //                    //vertex_rules[active_slot].append(v_obj.value);
-        //                 }
-        //                 if(!rootItems.empty()){
-        //                     vertex_rules[active_slot].append("# last else");
-        //                     vertex_rules[active_slot].append(v_obj.key);
-        //                     vertex_rules[active_slot].append(" = ");
-        //                     vertex_rules[active_slot].append(v_obj.value);
-        //                     vertex_rules[active_slot].append("\n");
-        //                 }
-        //             }
-        //             // if(!rootItems.empty()){
-        //             //     vertex_rules[active_slot].append("# visited? ");
-        //             //     vertex_rules[active_slot].append(v_obj.key);
-        //             //     vertex_rules[active_slot].append(" visited[v] ");
-        //             //     vertex_rules[active_slot].append_int(visited[v]);
-        //             //     vertex_rules[active_slot].append("\n");
-        //             // }
-        //             if (!visited[v]) {
-        //                 visited[v] = true;
-        //                 if(v_obj.obj_type!=JSON_STRING && v_obj.obj_type!=JSON_NUMBER && v_obj.obj_type!=JSON_BOOLEAN && v_obj.obj_type!=JSON_NULL){
-        //                     traversal_stack.push(DFSState{v, 0, current_idx});
-        //                     offset_edge_idx=0;
-        //                 }
-        //             }
-        //             state.current_edge_idx++;
-        //         } else {
-        //             // 3. Close rule on exit
-        //             if(child_counts[u]>0){
-        //                 if (u_obj.obj_type == JSON_OBJECT &&  rootType==u8"object")
-        //                     vertex_rules[active_slot].append(" ws \"}\" ws ");
-        //                 else if (u_obj.obj_type == JSON_OBJECT &&  rootType==u8"array"){
-        //                     vertex_rules[active_slot].append(" ws \"]\" ws ");
-        //                     if(!rootItems.empty()){
-        //                         current_idx = u;
-        //                     }
-        //                 }
-        //             }
-        //             visited[u] = true;
-        //             if(highest_vertex_id<=u)highest_vertex_id=u+1;
-        //             traversal_stack.pop();
-        //             offset_edge_idx=0;
-        //         }
-        //         }
-        //         // if(traversal_stack.empty() && highest_vertex_id<vertices.size()-1){
-        //         //     while(highest_vertex_id<vertices.size()-1 &&  visited[highest_vertex_id]){
-        //         //         highest_vertex_id++;
-        //         //     }
-        //         //     if(highest_vertex_id<vertices.size()-1){
-        //         //         traversal_stack.push(DFSState{highest_vertex_id, 0, u+1});
-        //         //         offset_edge_idx=0;
-        //         //     }
-        //         // }
-        //     }
-        // };
 
         template <size_t MaxDepth>
         constexpr object_scope_frame& current_schema_frame(cairns::fixed_stack<object_scope_frame, MaxDepth>& stack) noexcept {
