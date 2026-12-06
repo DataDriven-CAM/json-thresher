@@ -317,7 +317,7 @@ struct array_emit_state {
     bool has_items_child = false;
 };
 
-template <size_t AccumulatorSize, size_t MaxDepth = 64>
+template <size_t AccumulatorSize, size_t MaxDepth = 128>
 struct gbnf_emitter {
     std::span<const std::tuple<size_t, jobject>> vertices{};
     cairns::fixed_string<AccumulatorSize> out{};
