@@ -335,7 +335,7 @@ struct object_emit_state {
     size_t add_prop_start = 0;
     size_t props_start = 0;
     size_t current_opt_start = 0;
-    std::array<prop_span, 64> opt_spans{};
+    std::array<prop_span, 128> opt_spans{};
     size_t opt_count = 0;
 };
 
