@@ -258,8 +258,8 @@ namespace sylvanmats::metaphrase{
         [[=cairns::print_bool_when{false}, =cairns::print_label{"closed"}]] bool additional_properties = true;      // Set false by "additionalProperties": false
         bool additional_items = true;
         [[=cairns::print_label{"type"}, =cairns::bitmask_enum{}]] SCHEMA_TYPE type_mask = SCHEMA_TYPE::SCHEMA_TYPE_ANY;
-        size_t min_items = 0;                   // Array lower bound ("minItems")
-        size_t max_items = std::numeric_limits<size_t>::max(); // Array upper bound ("maxItems")
+        [[=cairns::skip_print{}]]std::optional<size_t> min_items{};                   // Array lower bound ("minItems")
+        [[=cairns::skip_print{}]]std::optional<size_t> max_items{};
         std::optional<size_t> min_length{};                  // String lower bound ("minLength")
         std::optional<size_t> max_length{}; // String upper bound ("maxLength")
         std::u8string_view pattern{};           // Regex constraint ("pattern" or "format")
@@ -312,6 +312,8 @@ struct array_emit_state {
     size_t item_start = 0;
     size_t prefix_count = 0;
     bool has_items_child = false;
+    std::optional<size_t> min_items{};
+    std::optional<size_t> max_items{};
 };
 
 template <size_t AccumulatorSize, size_t MaxDepth = 128>
@@ -548,10 +550,12 @@ struct object_emit_state {
             }
         } else if (has_type(obj.type_mask, SCHEMA_TYPE_ARRAY)) {
             out += "\"[\" ws ";
-            if (obj.additional_items) {
+            const size_t min_i = obj.min_items.value_or(0);
+            const bool allow_empty = (min_i == 0) && (!obj.max_items.has_value() || *obj.max_items > 0);
+            if (obj.additional_items && allow_empty) {
                 out += "( ";
             }
-            array_stack.emplace(out.size(), size_t{0}, false);
+            array_stack.emplace(out.size(), size_t{0}, false, obj.min_items, obj.max_items);
         } else if (obj.enum_count > 0 || obj.type_mask != SCHEMA_TYPE_ANY || child_count == 0) {
             emit_primitive_type(obj);
         }
@@ -676,22 +680,80 @@ struct object_emit_state {
                 out += " ws \"}\"";
             }
         } else if (has_type(obj.type_mask, SCHEMA_TYPE_ARRAY)) {
-            array_emit_state st{};
-            if (!array_stack.empty()) {
-                st = array_stack.back();
-                array_stack.pop();
-            }
+            do {
+                array_emit_state st{};
+                if (!array_stack.empty()) {
+                    st = array_stack.back();
+                    array_stack.pop();
+                }
 
-            if (st.prefix_count > 0 && !obj.additional_items) {
-                out += " ws \"]\"";
-            } else if (child_count == 0 || st.item_start >= out.size()) {
-                out += "value ( \",\" ws value )* )? ws \"]\"";
-            } else {
-                std::string_view item_rule = out.view().substr(st.item_start, out.size() - st.item_start);
-                out += " ( \",\" ws ";
-                out += item_rule;
-                out += " )* )? ws \"]\"";
-            }
+                if (st.prefix_count > 0 && !obj.additional_items) {
+                    out += " ws \"]\"";
+                    break;
+                }
+
+                const size_t min_i = st.min_items.value_or(0);
+                const bool has_max = st.max_items.has_value();
+                const size_t max_i = st.max_items.value_or(0);
+
+                // Edge case: maxItems: 0 -> empty array "[]"
+                if (has_max && max_i == 0) {
+                    out.length = st.item_start;
+                    out += "\"]\"";
+                    break;
+                }
+
+                // Fast path: default unbounded array (minItems == 0, no maxItems)
+                if (min_i == 0 && !has_max) {
+                    if (child_count == 0 || st.item_start >= out.size()) {
+                        out += "value ( \",\" ws value )* )? ws \"]\"";
+                    } else {
+                        std::string_view item_rule = out.view().substr(st.item_start, out.size() - st.item_start);
+                        out += " ( \",\" ws ";
+                        out += item_rule;
+                        out += " )* )? ws \"]\"";
+                    }
+                    break;
+                }
+
+                // Bounded path: minItems >= 1 and/or maxItems >= 1
+                cairns::fixed_string<1024> item_buf{};
+                if (child_count == 0 || st.item_start >= out.size()) {
+                    item_buf += "value";
+                } else {
+                    item_buf += out.view().substr(st.item_start, out.size() - st.item_start);
+                }
+                out.length = st.item_start;
+
+                if (min_i == 0) {
+                    out += "( ";
+                    out += item_buf.view();
+                    for (size_t k = 1; k < max_i; ++k) {
+                        out += " ( \",\" ws ";
+                        out += item_buf.view();
+                        out += " )?";
+                    }
+                    out += " )? ws \"]\"";
+                } else {
+                    out += item_buf.view();
+                    for (size_t k = 1; k < min_i; ++k) {
+                        out += " \",\" ws ";
+                        out += item_buf.view();
+                    }
+                    if (!has_max) {
+                        out += " ( \",\" ws ";
+                        out += item_buf.view();
+                        out += " )*";
+                    } else {
+                        for (size_t k = min_i; k < max_i; ++k) {
+                            out += " ( \",\" ws ";
+                            out += item_buf.view();
+                            out += " )?";
+                        }
+                    }
+                    out += " ws \"]\"";
+                }
+            } while (false);
         }
 
         // Close optional property wrapper if entered via EDGE_KIND_PROPERTIES and not required
@@ -699,7 +761,7 @@ struct object_emit_state {
             auto& st = obj_stack.back();
             if (st.has_required_before) {
                 out += " )?";
-            } else if (st.opt_count < 64) {
+            } else if (st.opt_count < 128) {
                 st.opt_spans[st.opt_count++] = prop_span{st.current_opt_start, out.size()};
             }
         }
@@ -850,8 +912,11 @@ struct object_emit_state {
                         parentStack.back().edge_kind == EDGE_KIND_ONEOF ||
                         parentStack.back().edge_kind == EDGE_KIND_ANYOF ||
                         !is_schema_keyword(current_key));
+                    const bool in_literal_container = !parentStack.empty() &&
+                            (parentStack.back().edge_kind == EDGE_KIND_PROPERTIES ||
+                            parentStack.back().edge_kind == EDGE_KIND_PATTERN_PROPERTIES);
 
-                    if (creates_vertex && !is_metadata_only_keyword(current_key)) {
+                    if (creates_vertex && (in_literal_container || !is_metadata_only_keyword(current_key))) {
                         vertices.emplace(idx1, jobject{.obj_type = JSON_OBJECT, .context = schemaContext, .id = idx1, .parent_id = parent_id, .key = current_key, .value = jsonBuffer.substr(cursor, 1), .depth = parentStack.size()});
                         if (idx1 > 0) {
                             edges.emplace(parent_id, idx1, edge_kind, schemaContext);
@@ -885,7 +950,7 @@ struct object_emit_state {
                         }
                     }
 
-                    parentStack.pop();
+                    if(parentStack.size() > 1)parentStack.pop();
                     
                 }
                 else if(jsonBuffer[cursor]=='['){
@@ -946,13 +1011,20 @@ struct object_emit_state {
                     hitComma=false;
                 }
                 else if(jsonBuffer[cursor]==']'){
-                    parentStack.pop();
+                    if(parentStack.size() > 1)parentStack.pop();
                 }
                 else if(jsonBuffer[cursor]=='"'){
                     cursor++;
                     size_t startOffset=cursor;
                     size_t c=0;
-                    while(cursor<jsonBuffer.size() && jsonBuffer[cursor]!='"'){if(jsonBuffer[cursor]=='\\'){cursor++;};cursor++;c++;};
+                    while(cursor<jsonBuffer.size()){
+                        if(jsonBuffer[cursor]=='\\'){cursor++;};
+                        if (jsonBuffer[cursor] == u8'"') {
+                            break;
+                        }
+                        cursor++;
+                        c++;
+                    };
                     if(std::get<1>(vertices[parentStack.back().vertex_id]).obj_type==JSON_ARRAY || parentStack.back().is_array){
                         size_t idx1 = vertices.size();
                         std::u8string_view current_key = (keyEnd > keyStart) ? jsonBuffer.substr(keyStart, keyEnd - keyStart) : u8"";
@@ -1016,6 +1088,8 @@ struct object_emit_state {
                                     (parentStack.back().edge_kind == EDGE_KIND_PROPERTIES ||
                                     parentStack.back().edge_kind == EDGE_KIND_PATTERN_PROPERTIES);
                             const bool is_literal_key_mode = in_literal_container || (schemaContext == MODE_DATAKEY || schemaContext == MODE_REGEXKEY);
+                            if(!in_literal_container && is_keyword_implemented(current_key)) {
+                            }
                             EDGE_KIND edge_kind=getEdgeKind(current_key);
                             if(!is_literal_key_mode && edge_kind==EDGE_KIND_REQUIRED){
                                 //parentStack.back().edge_kind=edge_kind;
@@ -1028,6 +1102,9 @@ struct object_emit_state {
                                 // keyEnd = 0;
                             }
                             else if(edge_kind==EDGE_KIND_DEFINITIONS){
+                                while (!pendingRequired.empty() && pendingRequired.back().owner_vertex_id == parentStack.back().vertex_id) {
+                                    pendingRequired.pop();
+                                }
                                 while(parentStack.size()>1)parentStack.pop();
                                 parentStack.back().edge_kind=edge_kind;
                             }
@@ -1193,6 +1270,12 @@ struct object_emit_state {
                         std::get<1>(vertices[parentStack.back().vertex_id]).min_length = parsed_uint(jsonBuffer.substr(itStart, cursor - itStart));
                     } else if (edge_kind==EDGE_KIND_MAX_LENGTH) {
                         std::get<1>(vertices[parentStack.back().vertex_id]).max_length = parsed_uint(jsonBuffer.substr(itStart, cursor - itStart));
+                    }
+                    else if (edge_kind==EDGE_KIND_MIN_ITEMS) {
+                        std::get<1>(vertices[parentStack.back().vertex_id]).min_items = parsed_uint(jsonBuffer.substr(itStart, cursor - itStart));
+                    }
+                    else if (edge_kind==EDGE_KIND_MAX_ITEMS) {
+                        std::get<1>(vertices[parentStack.back().vertex_id]).max_items = parsed_uint(jsonBuffer.substr(itStart, cursor - itStart));
                     }
                     else if(hitPeriod){
                         size_t idx1 = vertices.size();
@@ -1504,9 +1587,9 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
             if(key == u8"contains") throw "JSON Schema keyword not implemented: contains";
             if(key == u8"minContains") throw "JSON Schema keyword not implemented: minContains";
             if(key == u8"maxContains") throw "JSON Schema keyword not implemented: maxContains";
-            if(key == u8"maxItems") throw "JSON Schema keyword not implemented: maxItems";
-            if(key == u8"minItems") throw "JSON Schema keyword not implemented: minItems";
-            if(key == u8"uniqueItems") throw "JSON Schema keyword not implemented: uniqueItems";
+            if(key == u8"maxItems") true;
+            if(key == u8"minItems") true;
+            if(key == u8"uniqueItems") true;
             if(key == u8"properties") return true;
             if(key == u8"patternProperties") return true;
             if(key == u8"additionalProperties") return true;
@@ -1600,7 +1683,7 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
         }
 
         constexpr bool is_metadata_only_keyword(std::u8string_view key){
-             return key==u8"$schema" || key==u8"$id" || key==u8"$comment" || key==u8"$vocabulary" || key==u8"title" || key==u8"description" || key==u8"default" || key==u8"examples" || key==u8"tsType" || key.starts_with(u8"x-");
+             return key==u8"$schema" || key==u8"$id" || key==u8"$comment" || key==u8"$vocabulary" || key==u8"title" || key==u8"description" || key==u8"default" || key==u8"examples" || key==u8"tsType"|| key == u8"uniqueItems" || key.starts_with(u8"x-");
         };
 
         constexpr void skip_json_value(std::u8string_view jsonBuffer, size_t& cursor) noexcept {
