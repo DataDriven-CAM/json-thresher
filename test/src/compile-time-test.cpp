@@ -837,4 +837,38 @@ TEST_CASE("GBNF: minLength, maxLength, and x-* vendor extensions") {
     CHECK_FALSE(validate_gbnf(gbnfView, R"({"name": "pkg", "version": "1.0.0", "tag": "abcdef"})")); // maxLength: 5 violated
 }
 
+TEST_CASE("GBNF: definitions before root type and properties") {
+    static constexpr std::u8string_view sample_schema = u8R"({
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Definitions first schema",
+  "definitions": {
+    "person": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" }
+      },
+      "required": ["name"],
+      "additionalProperties": false
+    }
+  },
+  "type": "object",
+  "properties": {
+    "author": { "$ref": "#/definitions/person" },
+    "version": { "type": "string" }
+  },
+  "required": ["author"],
+  "additionalProperties": false
+})";
+
+    sylvanmats::metaphrase::GBackusNaurFormation<sample_schema.size()> gBackusNaurFormation{};
+    static constexpr auto gbnf = gBackusNaurFormation(sample_schema);
+    constexpr std::string_view gbnfView = gbnf.view();
+    std::cout << gbnfView << std::endl;
+
+    target_test_environment();
+    CHECK(validate_gbnf(gbnfView, R"({"author": {"name": "Jane"}, "version": "1.0.0"})"));
+    CHECK(validate_gbnf(gbnfView, R"({"author": {"name": "Jane"}})"));
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({"version": "1.0.0"})"));
+}
+
 }

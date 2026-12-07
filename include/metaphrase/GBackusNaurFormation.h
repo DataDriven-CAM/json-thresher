@@ -574,7 +574,7 @@ struct object_emit_state {
             st.current_opt_start = out.size();
             out += "property-slice-";
             out.append_uint(v);
-            if (st.opt_count < 64) {
+            if (st.opt_count < 128) {
                 st.opt_spans[st.opt_count++] = prop_span{st.current_opt_start, out.size()};
             }
             st.prop_count++;
@@ -768,6 +768,11 @@ struct object_emit_state {
 
         // Terminate top-level GBNF rule line
         if (obj.parent_id == 0) {
+            if ((obj.key.empty() || obj.key == u8"root") &&
+                obj.obj_type != GBNF_PATTERN_KEY && obj.obj_type != GBNF_ITEM_BLOCK &&
+                obj.obj_type != GBNF_PROPERTY_SLICE && obj.obj_type != JSON_META_ROOT) {
+                out += " ws";
+            }
             out += "\n";
         }
     }
@@ -900,8 +905,12 @@ struct object_emit_state {
                     if (edge_kind == EDGE_KIND_AST) {
                         edge_kind = getEdgeKind(current_key);
                     }
-                    while(parentStack.back().edge_kind==EDGE_KIND_DEFINITIONS && parentStack.size()>1)parentStack.pop();
+                    // while(parentStack.back().edge_kind==EDGE_KIND_DEFINITIONS && parentStack.size()>1)parentStack.pop();
                     size_t parent_id=parentStack.back().vertex_id;
+                    if (parentStack.back().edge_kind == EDGE_KIND_DEFINITIONS) {
+                        parent_id = 0;          // Attach `person` directly to #0 (sibling of #1 root!)
+                        //edge_kind = EDGE_KIND_AST;
+                    }
                     SCHEMA_CONTEXT schemaContext=(edge_kind == EDGE_KIND_PATTERN_PROPERTIES) ? MODE_REGEXKEY : (edge_kind==EDGE_KIND_PROPERTIES) ? MODE_DATAKEY : MODE_SCHEMA;
                     const bool is_literal_key_mode = (schemaContext == MODE_DATAKEY || schemaContext == MODE_REGEXKEY);
                     const bool creates_vertex = is_schema_object(current_key) &&
@@ -916,7 +925,9 @@ struct object_emit_state {
                             (parentStack.back().edge_kind == EDGE_KIND_PROPERTIES ||
                             parentStack.back().edge_kind == EDGE_KIND_PATTERN_PROPERTIES);
 
-                    if (creates_vertex && (in_literal_container || !is_metadata_only_keyword(current_key))) {
+                    if(edge_kind==EDGE_KIND_DEFINITIONS){
+                        parentStack.emplace(size_t{0}, parentStack.size(), EDGE_KIND_DEFINITIONS, MODE_SCHEMA, false, false);
+                    } else if (creates_vertex && (in_literal_container || !is_metadata_only_keyword(current_key))) {
                         vertices.emplace(idx1, jobject{.obj_type = JSON_OBJECT, .context = schemaContext, .id = idx1, .parent_id = parent_id, .key = current_key, .value = jsonBuffer.substr(cursor, 1), .depth = parentStack.size()});
                         if (idx1 > 0) {
                             edges.emplace(parent_id, idx1, edge_kind, schemaContext);
@@ -1105,7 +1116,7 @@ struct object_emit_state {
                                 while (!pendingRequired.empty() && pendingRequired.back().owner_vertex_id == parentStack.back().vertex_id) {
                                     pendingRequired.pop();
                                 }
-                                while(parentStack.size()>1)parentStack.pop();
+                                // while(parentStack.size()>1)parentStack.pop();
                                 parentStack.back().edge_kind=edge_kind;
                             }
                             else if(!is_literal_key_mode && edge_kind==EDGE_KIND_ITEMS){
