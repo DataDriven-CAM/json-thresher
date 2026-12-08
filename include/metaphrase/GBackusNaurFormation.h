@@ -692,16 +692,27 @@ struct object_emit_state {
                                 auto sp = st.opt_spans[i];
                                 tmp += out.view().substr(sp.start, sp.end - sp.start);
                             }
+                            if (obj.additional_properties && !st.has_add_prop_schema) {
+                                tmp += " | string ws \":\" ws value";
+                            }
                             tmp += " ) ( \",\" ws ( ";
                             for (size_t i = 0; i < n; ++i) {
                                 if (i > 0) tmp += " | ";
                                 auto sp = st.opt_spans[i];
                                 tmp += out.view().substr(sp.start, sp.end - sp.start);
                             }
+                            if (obj.additional_properties && !st.has_add_prop_schema) {
+                                tmp += " | string ws \":\" ws value";
+                            }
                             tmp += " ) )* )?";
                         }
                         out.length = st.props_start;//truncate(st.props_start); // Or set length = st.props_start
                         out += tmp.view();
+                    }
+                    if (obj.additional_properties && !st.has_add_prop_schema && (st.has_required_before || st.opt_count <= 8)) {
+                        out += (st.prop_count > 0)
+                            ? " ( \",\" ws string ws \":\" ws value )*"
+                            : " ( string ws \":\" ws value ( \",\" ws string ws \":\" ws value )* )?";
                     }
                     obj_stack.pop();
                 }
