@@ -1213,7 +1213,7 @@ struct object_emit_state {
                             continue;
                         }
                         if(edge_kind==EDGE_KIND_REF){
-                        std::string_view ref_sv = jsonBuffer.substr(startOffset, cursor - startOffset);
+                        std::u8string_view ref_sv = jsonBuffer.substr(startOffset, cursor - startOffset);
                         if (ref_sv.starts_with(u8"#/definitions/")) {
                             std::get<1>(vertices[parentStack.back().vertex_id]).value = ref_sv.substr(14);
                         } else if (ref_sv.starts_with(u8"#/$defs/")) {
