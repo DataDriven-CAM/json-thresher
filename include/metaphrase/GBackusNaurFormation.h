@@ -1213,11 +1213,17 @@ struct object_emit_state {
                             continue;
                         }
                         if(edge_kind==EDGE_KIND_REF){
-                            //schemaContext=MODE_SCHEMA;
-                            if(jsonBuffer.substr(startOffset, cursor - startOffset).starts_with(u8"#/definitions/"))startOffset+=14;
-                            else if(jsonBuffer.substr(startOffset, cursor - startOffset).starts_with(u8"#/$defs/"))startOffset+=8;
-                            std::get<1>(vertices[parentStack.back().vertex_id]).value=jsonBuffer.substr(startOffset, cursor - startOffset);
-                            std::get<1>(vertices[parentStack.back().vertex_id]).is_ref=true;
+                        std::string_view ref_sv = jsonBuffer.substr(startOffset, cursor - startOffset);
+                        if (ref_sv.starts_with(u8"#/definitions/")) {
+                            std::get<1>(vertices[parentStack.back().vertex_id]).value = ref_sv.substr(14);
+                        } else if (ref_sv.starts_with(u8"#/$defs/")) {
+                            std::get<1>(vertices[parentStack.back().vertex_id]).value = ref_sv.substr(8);
+                        } else if (ref_sv == u8"#") {
+                            std::get<1>(vertices[parentStack.back().vertex_id]).value = u8"root";
+                        } else {
+                            // External schema URI (e.g. "https://www.schemastore.org/prettierrc.json") -> generic JSON `value`
+                            std::get<1>(vertices[parentStack.back().vertex_id]).value = u8"value";
+                        }
                             parentStack.back().edge_kind=edge_kind;
                         }
                         else if(edge_kind==EDGE_KIND_REQUIRED){
