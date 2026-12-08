@@ -908,7 +908,7 @@ struct object_emit_state {
                     // while(parentStack.back().edge_kind==EDGE_KIND_DEFINITIONS && parentStack.size()>1)parentStack.pop();
                     size_t parent_id=parentStack.back().vertex_id;
                     if (parentStack.back().edge_kind == EDGE_KIND_DEFINITIONS) {
-                        parent_id = 0;          // Attach `person` directly to #0 (sibling of #1 root!)
+                        parent_id = 0;          // Attach defintion rules directly to #0 (sibling of #1 root!)
                         //edge_kind = EDGE_KIND_AST;
                     }
                     SCHEMA_CONTEXT schemaContext=(edge_kind == EDGE_KIND_PATTERN_PROPERTIES) ? MODE_REGEXKEY : (edge_kind==EDGE_KIND_PROPERTIES) ? MODE_DATAKEY : MODE_SCHEMA;
@@ -1700,7 +1700,7 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
         }
 
         constexpr bool is_metadata_only_keyword(std::u8string_view key){
-             return key==u8"$schema" || key==u8"$id" || key==u8"$comment" || key==u8"$vocabulary" || key==u8"title" || key==u8"description" || key==u8"default" || key==u8"examples" || key==u8"tsType"|| key == u8"uniqueItems" || key.starts_with(u8"x-");
+             return key==u8"$schema" || key==u8"$id" || key==u8"$comment" || key==u8"$vocabulary" || key==u8"title" || key==u8"description" || key==u8"default" || key==u8"examples" || key==u8"tsType"|| key == u8"uniqueItems" || key == u8"$comment" || key.starts_with(u8"x-");
         };
 
         constexpr void skip_json_value(std::u8string_view jsonBuffer, size_t& cursor) noexcept {
