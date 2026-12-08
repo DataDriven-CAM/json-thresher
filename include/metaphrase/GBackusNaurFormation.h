@@ -1027,14 +1027,15 @@ struct object_emit_state {
                 else if(jsonBuffer[cursor]=='"'){
                     cursor++;
                     size_t startOffset=cursor;
-                    size_t c=0;
                     while(cursor<jsonBuffer.size()){
-                        if(jsonBuffer[cursor]=='\\'){cursor++;};
+                        if (jsonBuffer[cursor] == u8'\\') {
+                            cursor += 2; // Skip escaped character (\", \\, \n, etc.)
+                            continue;
+                        }
                         if (jsonBuffer[cursor] == u8'"') {
                             break;
                         }
                         cursor++;
-                        c++;
                     };
                     if(std::get<1>(vertices[parentStack.back().vertex_id]).obj_type==JSON_ARRAY || parentStack.back().is_array){
                         size_t idx1 = vertices.size();
@@ -1700,7 +1701,7 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
         }
 
         constexpr bool is_metadata_only_keyword(std::u8string_view key){
-             return key==u8"$schema" || key==u8"$id" || key==u8"$comment" || key==u8"$vocabulary" || key==u8"title" || key==u8"description" || key==u8"default" || key==u8"examples" || key==u8"tsType"|| key == u8"uniqueItems" || key == u8"$comment" || key.starts_with(u8"x-");
+             return key==u8"$schema" || key==u8"$id" || key==u8"$comment" || key==u8"$vocabulary" || key==u8"title" || key==u8"description" || key==u8"default" || key==u8"examples" || key==u8"tsType"|| key == u8"uniqueItems" || key.starts_with(u8"x-");
         };
 
         constexpr void skip_json_value(std::u8string_view jsonBuffer, size_t& cursor) noexcept {
