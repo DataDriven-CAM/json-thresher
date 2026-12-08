@@ -434,6 +434,21 @@ struct object_emit_state {
         if (multi) out += " )";
     }
 
+    constexpr void emit_primitive_mask(const jobject& obj, uint8_t mask) noexcept {
+        bool first = true;
+        size_t count = 0;
+        for (uint8_t bit : {SCHEMA_TYPE_STRING, SCHEMA_TYPE_NUMBER, SCHEMA_TYPE_INTEGER, SCHEMA_TYPE_BOOLEAN, SCHEMA_TYPE_NULL}) {
+            if (mask & bit) ++count;
+        }
+        if (count > 1) out += "( ";
+        if (mask & SCHEMA_TYPE_STRING)  { if (!first) out += " | "; emit_string_constraint(obj); first = false; }
+        if (mask & SCHEMA_TYPE_NUMBER)  { if (!first) out += " | "; out += "number";             first = false; }
+        if (mask & SCHEMA_TYPE_INTEGER) { if (!first) out += " | "; out += "integer";            first = false; }
+        if (mask & SCHEMA_TYPE_BOOLEAN) { if (!first) out += " | "; out += "boolean";            first = false; }
+        if (mask & SCHEMA_TYPE_NULL)    { if (!first) out += " | "; out += "null";               first = false; }
+        if (count > 1) out += " )";
+    }
+
     template <typename VertexTuple>
     constexpr void on_enter(size_t u, const VertexTuple& v_data, size_t child_count) noexcept {
         if (u == 0) return;
@@ -540,15 +555,28 @@ struct object_emit_state {
         }
 
         // 4. Node body by schema type (only emit "value" if leaf with no child edges!)
+        const uint8_t prim_bits = static_cast<uint8_t>(obj.type_mask) & ~(SCHEMA_TYPE_OBJECT | SCHEMA_TYPE_ARRAY);
+
         if (has_type(obj.type_mask, SCHEMA_TYPE_OBJECT)) {
+            if (prim_bits != 0) {
+                out += "( ";
+            }
             if (child_count == 0 && obj.additional_properties) {
                 // Open object with no declared properties -> delegate directly to built-in `object` rule
                 out += "object";
+                if (prim_bits != 0) {
+                    out += " | ";
+                    emit_primitive_mask(obj, prim_bits);
+                    out += " )";
+                }
             } else {
                 out += "\"{\" ws ";
-                obj_stack.emplace(0, false, false, 0, out.size());
+                obj_stack.emplace(0, false, false, 0, out.size(), prim_bits != 0);
             }
         } else if (has_type(obj.type_mask, SCHEMA_TYPE_ARRAY)) {
+            if (prim_bits != 0) {
+                out += "( ";
+            }
             out += "\"[\" ws ";
             const size_t min_i = obj.min_items.value_or(0);
             const bool allow_empty = (min_i == 0) && (!obj.max_items.has_value() || *obj.max_items > 0);
@@ -556,7 +584,7 @@ struct object_emit_state {
                 out += "( ";
             }
             array_stack.emplace(out.size(), size_t{0}, false, obj.min_items, obj.max_items);
-        } else if (obj.enum_count > 0 || obj.type_mask != SCHEMA_TYPE_ANY || child_count == 0) {
+        } else if (!obj.enum_values.empty() || obj.type_mask != SCHEMA_TYPE_ANY || child_count == 0) {
             emit_primitive_type(obj);
         }
     }
@@ -678,6 +706,12 @@ struct object_emit_state {
                     obj_stack.pop();
                 }
                 out += " ws \"}\"";
+                const uint8_t prim_bits = static_cast<uint8_t>(obj.type_mask) & ~(SCHEMA_TYPE_OBJECT | SCHEMA_TYPE_ARRAY);
+                if (prim_bits != 0) {
+                    out += " | ";
+                    emit_primitive_mask(obj, prim_bits);
+                    out += " )";
+                }
             }
         } else if (has_type(obj.type_mask, SCHEMA_TYPE_ARRAY)) {
             do {
@@ -754,6 +788,12 @@ struct object_emit_state {
                     out += " ws \"]\"";
                 }
             } while (false);
+            const uint8_t prim_bits = static_cast<uint8_t>(obj.type_mask) & ~(SCHEMA_TYPE_OBJECT | SCHEMA_TYPE_ARRAY);
+            if (prim_bits != 0) {
+                out += " | ";
+                emit_primitive_mask(obj, prim_bits);
+                out += " )";
+            }
         }
 
         // Close optional property wrapper if entered via EDGE_KIND_PROPERTIES and not required
