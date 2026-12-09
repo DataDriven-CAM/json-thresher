@@ -250,7 +250,7 @@ namespace sylvanmats::metaphrase{
         std::u8string_view key{};
         std::u8string_view value{};
         [[=cairns::skip_print{}]] size_t depth=0;
-        [[=cairns::skip_print{}]] source_location object_source_location;
+        //[[=cairns::skip_print{}]] source_location object_source_location;
         
         // --- Direct GBNF Grammar Properties ---
         bool is_ref=false;
@@ -271,10 +271,14 @@ namespace sylvanmats::metaphrase{
         [[=cairns::skip_print{}]] bool is_sliced = false;
         size_t enum_count = 0;
         bool enum_overflow = false;
+        std::optional<double> minimum{};
+        std::optional<double> maximum{};
+        bool exclusive_min = false;
+        bool exclusive_max = false;
 
         constexpr void append_enum_literal(std::u8string_view literal, bool is_string) noexcept {
-            if (enum_count < enum_values.size()) {
-                enum_values[enum_count++] = enum_literal{literal, is_string};
+            if (enum_values.size() < 32) {
+                enum_values.emplace(literal, is_string);
             } else {
                 enum_overflow = true;
             }
@@ -385,53 +389,81 @@ struct object_emit_state {
     }
 
     constexpr void emit_primitive_type(const jobject& obj) noexcept {
-    if (obj.enum_count > 0 && !obj.enum_overflow) {
-        if (obj.enum_count > 1) out += "( ";
-        for (size_t i = 0; i < obj.enum_count; ++i) {
-            if (i > 0) out += " | ";
-            if (obj.enum_values[i].is_string) {
-                out += "\"\\\"";
-                out += obj.enum_values[i].text;
-                out += "\\\"\"";
-            } else {
-                out += "\"";
-                out += obj.enum_values[i].text;
-                out += "\"";
-            }
+        if (!obj.const_value.empty()) {
+            out += "\"\\\"";
+            out += obj.const_value;
+            out += "\\\"\"";
+            return;
         }
-        if (obj.enum_count > 1) out += " )";
-        return;
-    }
-
-        uint8_t bits = static_cast<uint8_t>(obj.type_mask);
-        if (bits == 0) {
-            out += "value";
+        if (!obj.enum_values.empty() && !obj.enum_overflow) {
+            if (obj.enum_values.size() > 1) out += "( ";
+            for (size_t i = 0; i < obj.enum_values.size(); ++i) {
+                if (i > 0) out += " | ";
+                if (obj.enum_values[i].is_string) {
+                    out += "\"\\\"";
+                    out += obj.enum_values[i].text;
+                    out += "\\\"\"";
+                } else {
+                    out += "\"";
+                    out += obj.enum_values[i].text;
+                    out += "\"";
+                }
+            }
+            if (obj.enum_values.size() > 1) out += " )";
             return;
         }
 
-        bool multi = (std::popcount(bits) > 1);
-        if (multi) out += "( ";
+        emit_primitive_mask(obj, static_cast<uint8_t>(obj.type_mask));
+    }
 
-        bool first = true;
-        if (has_type(obj.type_mask, SCHEMA_TYPE_STRING)) {
-            emit_string_constraint(obj);
-            first = false;
+    constexpr size_t count_digits(size_t v) noexcept {
+        size_t d = 1;
+        while (v >= 10) { v /= 10; ++d; }
+        return d;
+    }
+
+    constexpr void emit_integer_constraint(const jobject& obj) noexcept {
+        const bool non_negative = obj.minimum.has_value() &&
+            (*obj.minimum > 0.0 || (*obj.minimum == 0.0 && !obj.exclusive_min));
+        const bool strictly_positive = obj.minimum.has_value() &&
+            (*obj.minimum > 0.0 || (*obj.minimum == 0.0 && obj.exclusive_min));
+
+        if (!non_negative) {
+            out += "\"-\"? integer";
+            return;
         }
 
-        auto emit_one = [&](SCHEMA_TYPE flag, std::string_view rule) {
-            if (has_type(obj.type_mask, flag)) {
-                if (!first) out += " | ";
-                out += rule;
-                first = false;
+        if (obj.maximum.has_value() && *obj.maximum >= 1.0) {
+            size_t max_int = static_cast<size_t>(*obj.maximum);
+            if (obj.exclusive_max && max_int > 0) --max_int;
+            size_t max_d = count_digits(max_int);
+            if (strictly_positive) {
+                out += "[1-9]";
+                if (max_d > 1) {
+                    out += " [0-9]{0,";
+                    out.append_uint(max_d - 1);
+                    out += "}";
+                }
+            } else {
+                out += "[0-9]{1,";
+                out.append_uint(max_d);
+                out += "}";
             }
-        };
+        } else if (strictly_positive) {
+            out += "[1-9] [0-9]*";
+        } else {
+            out += "integer";
+        }
+    }
 
-        emit_one(SCHEMA_TYPE_INTEGER, "integer");
-        emit_one(SCHEMA_TYPE_NUMBER,  "number");
-        emit_one(SCHEMA_TYPE_BOOLEAN, "boolean");
-        emit_one(SCHEMA_TYPE_NULL,    "\"null\"");
-
-        if (multi) out += " )";
+    constexpr void emit_number_constraint(const jobject& obj) noexcept {
+        const bool non_negative = obj.minimum.has_value() &&
+            (*obj.minimum > 0.0 || (*obj.minimum == 0.0 && !obj.exclusive_min));
+        if (!non_negative) {
+            out += "\"-\"? number";
+        } else {
+            out += "number";
+        }
     }
 
     constexpr void emit_primitive_mask(const jobject& obj, uint8_t mask) noexcept {
@@ -442,8 +474,8 @@ struct object_emit_state {
         }
         if (count > 1) out += "( ";
         if (mask & SCHEMA_TYPE_STRING)  { if (!first) out += " | "; emit_string_constraint(obj); first = false; }
-        if (mask & SCHEMA_TYPE_NUMBER)  { if (!first) out += " | "; out += "number";             first = false; }
-        if (mask & SCHEMA_TYPE_INTEGER) { if (!first) out += " | "; out += "integer";            first = false; }
+        if (mask & SCHEMA_TYPE_NUMBER)  { if (!first) out += " | "; emit_number_constraint(obj);                           first = false; }
+        if (mask & SCHEMA_TYPE_INTEGER) { if (!first) out += " | "; emit_integer_constraint(obj);                          first = false; }
         if (mask & SCHEMA_TYPE_BOOLEAN) { if (!first) out += " | "; out += "boolean";            first = false; }
         if (mask & SCHEMA_TYPE_NULL)    { if (!first) out += " | "; out += "null";               first = false; }
         if (count > 1) out += " )";
@@ -465,7 +497,7 @@ struct object_emit_state {
         const bool is_property = (incoming_edge == EDGE_KIND::EDGE_KIND_PROPERTIES);
         edge_stack.push(incoming_edge);
 
-        if ((incoming_edge == EDGE_KIND::EDGE_KIND_ONEOF || incoming_edge == EDGE_KIND::EDGE_KIND_ANYOF) &&
+        if ((incoming_edge == EDGE_KIND::EDGE_KIND_ONEOF || incoming_edge == EDGE_KIND::EDGE_KIND_ANYOF || incoming_edge == EDGE_KIND::EDGE_KIND_ALLOF) &&
             !combinator_stack.empty()) {
             size_t& branch_idx = combinator_stack.back();
             out += (branch_idx == 0) ? "( " : " | ";
@@ -595,6 +627,13 @@ struct object_emit_state {
         size_t /*edge_idx*/, size_t /*total_edges*/
     ) noexcept {
         incoming_edge = std::get<2>(e_data);
+        if (incoming_edge == EDGE_KIND_ALLOF || incoming_edge == EDGE_KIND_IF || incoming_edge == EDGE_KIND_THEN || incoming_edge == EDGE_KIND_ELSE) {
+            return cairns::dfs_control::prune_branch;
+        }
+        if (incoming_edge == EDGE_KIND_PROPERTIES && u < vertices.size() &&
+            std::get<1>(vertices[u]).type_mask == SCHEMA_TYPE_ANY) {
+            return cairns::dfs_control::prune_branch;
+        }
         if (incoming_edge == EDGE_KIND::EDGE_KIND_PROPERTIES &&
             v < vertices.size() && std::get<1>(vertices[v]).is_sliced &&
             !obj_stack.empty()) {
@@ -622,6 +661,9 @@ struct object_emit_state {
             if (!obj_stack.empty()) {
                 obj_stack.back().prop_count++;
             }
+            return cairns::dfs_control::prune_branch;
+        }
+        if(std::get<2>(e_data) == EDGE_KIND_PATTERN_PROPERTIES){
             return cairns::dfs_control::prune_branch;
         }
         if(std::get<2>(e_data) == EDGE_KIND_ITEMS){
@@ -951,7 +993,7 @@ struct object_emit_state {
                     }
                     EDGE_KIND edge_kind=getEdgeKind(current_key);
                     if(parentStack.back().edge_kind==EDGE_KIND_PROPERTIES || parentStack.back().edge_kind==EDGE_KIND_PATTERN_PROPERTIES || parentStack.back().edge_kind==EDGE_KIND_REF || parentStack.back().edge_kind==EDGE_KIND_ITEMS || parentStack.back().edge_kind==EDGE_KIND_ADDITIONAL_PROPERTIES || parentStack.back().edge_kind==EDGE_KIND_PREFIX_ITEMS
-                            || parentStack.back().edge_kind==EDGE_KIND_ONEOF|| parentStack.back().edge_kind==EDGE_KIND_ANYOF)
+                            || parentStack.back().edge_kind==EDGE_KIND_ONEOF || parentStack.back().edge_kind==EDGE_KIND_ANYOF|| parentStack.back().edge_kind==EDGE_KIND_ALLOF || parentStack.back().edge_kind==EDGE_KIND_IF || parentStack.back().edge_kind==EDGE_KIND_THEN || parentStack.back().edge_kind==EDGE_KIND_ELSE)
                         edge_kind=parentStack.back().edge_kind;
                     if (edge_kind == EDGE_KIND_AST) {
                         edge_kind = getEdgeKind(current_key);
@@ -971,6 +1013,10 @@ struct object_emit_state {
                         parentStack.back().edge_kind == EDGE_KIND_PREFIX_ITEMS ||
                         parentStack.back().edge_kind == EDGE_KIND_ONEOF ||
                         parentStack.back().edge_kind == EDGE_KIND_ANYOF ||
+                        parentStack.back().edge_kind == EDGE_KIND_ALLOF ||
+                        parentStack.back().edge_kind == EDGE_KIND_IF ||
+                        parentStack.back().edge_kind == EDGE_KIND_THEN ||
+                        parentStack.back().edge_kind == EDGE_KIND_ELSE ||
                         !is_schema_keyword(current_key));
                     const bool in_literal_container = !parentStack.empty() &&
                             (parentStack.back().edge_kind == EDGE_KIND_PROPERTIES ||
@@ -1000,20 +1046,36 @@ struct object_emit_state {
                 else if (jsonBuffer[cursor] == '}') {
                     if (!parentStack.empty() && !pendingRequired.empty()) {
                         const size_t owner_id = parentStack.back().vertex_id;
-                        for (size_t vid = 0; vid < vertices.size(); vid++) {
-                            if (owner_id == std::get<1>(vertices[vid]).parent_id) {
-                                std::get<1>(vertices[vid]).is_required = pendingRequired.anyOf([&](const auto& req) {
-                                    return req.owner_vertex_id == owner_id && req.key == std::get<1>(vertices[vid]).key;
-                                });
-                            }
-                        }
                         while (!pendingRequired.empty() && pendingRequired.back().owner_vertex_id == owner_id) {
+                            const auto req_key = pendingRequired.back().key;
                             pendingRequired.pop();
+
+                            bool found = false;
+                            for (size_t vid = 0; vid < vertices.size(); ++vid) {
+                                if (std::get<1>(vertices[vid]).parent_id == owner_id &&
+                                    std::get<1>(vertices[vid]).key == req_key) {
+                                    std::get<1>(vertices[vid]).is_required = true;
+                                    found = true;
+                                }
+                            }
+
+                            // Stub property vertex for subschemas like `then: { "required": ["url"] }` that omit `properties`
+                            if (!found && !req_key.empty()) {
+                                size_t stub_id = vertices.size();
+                                vertices.emplace(stub_id, jobject{
+                                    .obj_type = JSON_OBJECT,
+                                    .context = MODE_DATAKEY,
+                                    .id = stub_id,
+                                    .parent_id = owner_id,
+                                    .key = req_key,
+                                    .is_required = true
+                                });
+                                edges.emplace(owner_id, stub_id, EDGE_KIND_PROPERTIES, MODE_DATAKEY);
+                            }
                         }
                     }
 
-                    if(parentStack.size() > 1)parentStack.pop();
-                    
+                    if (parentStack.size() > 1) parentStack.pop();
                 }
                 else if(jsonBuffer[cursor]=='['){
                    size_t idx1 = vertices.size();
@@ -1059,6 +1121,11 @@ struct object_emit_state {
                     // keyEnd = 0;
                     if(is_literal_key_mode || edge_kind == EDGE_KIND_PREFIX_ITEMS || !is_schema_keyword(current_key))
                         parentStack.emplace(std::get<1>(vertices.back()).id, parentStack.size(), edge_kind, schemaContext, is_schema_object(current_key), true);
+                    else if(edge_kind == EDGE_KIND_ALLOF || edge_kind == EDGE_KIND_IF || edge_kind == EDGE_KIND_THEN || edge_kind == EDGE_KIND_ELSE){
+                        parentStack.emplace(parentStack.back().vertex_id, parentStack.back().depth, edge_kind, parentStack.back().context, parentStack.back().is_schema_object, true);
+                        keyStart = 0;
+                        keyEnd = 0;
+                    }
                     else if(edge_kind == EDGE_KIND_REQUIRED || edge_kind==EDGE_KIND_TYPE)
                         parentStack.emplace(parentStack.back().vertex_id, parentStack.back().depth, edge_kind, parentStack.back().context, parentStack.back().is_schema_object, true);
                     else
@@ -1116,8 +1183,8 @@ struct object_emit_state {
                         else if(edge_kind==EDGE_KIND_ENUM){
                             std::get<1>(vertices[parentStack.back().vertex_id]).append_enum_literal(jsonBuffer.substr(startOffset, cursor - startOffset), true);
                         }
-                        // else if(edge_kind==EDGE_KIND_ITEMS){
-                        //     std::get<1>(vertices[parentStack.back().vertex_id]).type_mask|=parse_schema_type_token(jsonBuffer.substr(startOffset, cursor - startOffset));
+                        // else if(edge_kind==EDGE_KIND_ALLOF){
+                        //     parentStack.back().is_array=true;
                         // }
                         // else if(schemaContext==MODE_DATAKEY || edge_kind==EDGE_KIND_TYPE || edge_kind==EDGE_KIND_ITEMS || parentStack.back().edge_kind==EDGE_KIND_PROPERTIES || parentStack.back().edge_kind==EDGE_KIND_PATTERN_PROPERTIES || parentStack.back().edge_kind==EDGE_KIND_REF || !is_schema_keyword(current_key)){
                         //     vertices.emplace(idx1, jobject{.obj_type=JSON_STRING, .id=idx1, .parent_id=parent_id, .key=jsonBuffer.substr(keyStart, keyEnd - keyStart), .value=jsonBuffer.substr(startOffset, cursor - startOffset), .depth=parentStack.size()});
@@ -1172,6 +1239,9 @@ struct object_emit_state {
                                 parentStack.back().edge_kind=edge_kind;
                             }
                             else if(!is_literal_key_mode && edge_kind==EDGE_KIND_ITEMS){
+                                parentStack.back().edge_kind=edge_kind;
+                            }
+                            else if((edge_kind==EDGE_KIND_IF || edge_kind==EDGE_KIND_THEN || edge_kind==EDGE_KIND_ELSE)){
                                 parentStack.back().edge_kind=edge_kind;
                             }
                             else if(is_literal_key_mode && (edge_kind==EDGE_KIND_PROPERTIES || edge_kind==EDGE_KIND_PATTERN_PROPERTIES)){
@@ -1265,17 +1335,18 @@ struct object_emit_state {
                             continue;
                         }
                         if(edge_kind==EDGE_KIND_REF){
-                        std::u8string_view ref_sv = jsonBuffer.substr(startOffset, cursor - startOffset);
-                        if (ref_sv.starts_with(u8"#/definitions/")) {
-                            std::get<1>(vertices[parentStack.back().vertex_id]).value = ref_sv.substr(14);
-                        } else if (ref_sv.starts_with(u8"#/$defs/")) {
-                            std::get<1>(vertices[parentStack.back().vertex_id]).value = ref_sv.substr(8);
-                        } else if (ref_sv == u8"#") {
-                            std::get<1>(vertices[parentStack.back().vertex_id]).value = u8"root";
-                        } else {
-                            // External schema URI (e.g. "https://www.schemastore.org/prettierrc.json") -> generic JSON `value`
-                            std::get<1>(vertices[parentStack.back().vertex_id]).value = u8"value";
-                        }
+                            std::u8string_view ref_sv = jsonBuffer.substr(startOffset, cursor - startOffset);
+                            if (ref_sv.starts_with(u8"#/definitions/")) {
+                                std::get<1>(vertices[parentStack.back().vertex_id]).value = ref_sv.substr(14);
+                            } else if (ref_sv.starts_with(u8"#/$defs/")) {
+                                std::get<1>(vertices[parentStack.back().vertex_id]).value = ref_sv.substr(8);
+                            } else if (ref_sv == u8"#") {
+                                std::get<1>(vertices[parentStack.back().vertex_id]).value = u8"root";
+                            } else {
+                                // External schema URI (e.g. "https://www.schemastore.org/prettierrc.json") -> generic JSON `value`
+                                std::get<1>(vertices[parentStack.back().vertex_id]).value = u8"value";
+                            }
+                            std::get<1>(vertices[parentStack.back().vertex_id]).is_ref=true;
                             parentStack.back().edge_kind=edge_kind;
                         }
                         else if(edge_kind==EDGE_KIND_REQUIRED){
@@ -1311,6 +1382,9 @@ struct object_emit_state {
                         else if(is_literal_key_mode || edge_kind==EDGE_KIND_PROPERTIES || edge_kind==EDGE_KIND_PATTERN_PROPERTIES || edge_kind==EDGE_KIND_REF || edge_kind==EDGE_KIND_TYPE || !is_schema_keyword(current_key)){
                             vertices.emplace(idx1, jobject{.obj_type=JSON_STRING, .context=schemaContext, .id=idx1, .parent_id=parent_id, .key=current_key, .value=jsonBuffer.substr(startOffset, cursor - startOffset), .depth=parentStack.size()});
                             edges.emplace(parent_id, idx1, edge_kind, schemaContext);
+                            if(edge_kind==EDGE_KIND_REF){
+                                std::get<1>(vertices.back()).is_ref=true;
+                            }
                         }
                         // else parentStack.back().edge_kind=edge_kind;
                         parentStack.back().edge_kind = EDGE_KIND_AST;
@@ -1335,7 +1409,20 @@ struct object_emit_state {
                     if(parentStack.back().is_array && edge_kind==EDGE_KIND_ENUM){
                         std::get<1>(vertices[parentStack.back().vertex_id]).append_enum_literal(jsonBuffer.substr(keyStart, keyEnd - keyStart), false);
                     }
-                    if (edge_kind==EDGE_KIND_MIN_LENGTH) {
+                    if (edge_kind==EDGE_KIND_MINIMUM) {
+                        std::get<1>(vertices[parentStack.back().vertex_id]).minimum = parsed_number(jsonBuffer.substr(itStart, cursor - itStart));
+                    } else if (edge_kind==EDGE_KIND_MAXIMUM) {
+                        std::get<1>(vertices[parentStack.back().vertex_id]).maximum = parsed_number(jsonBuffer.substr(itStart, cursor - itStart));
+                    } else if (edge_kind==EDGE_KIND_EXCLUSIVE_MINIMUM) {
+                        auto& target = std::get<1>(vertices[parentStack.back().vertex_id]);
+                        target.minimum = parsed_number(jsonBuffer.substr(itStart, cursor - itStart));
+                        target.exclusive_min = true;
+                    } else if (edge_kind==EDGE_KIND_EXCLUSIVE_MAXIMUM) {
+                        auto& target = std::get<1>(vertices[parentStack.back().vertex_id]);
+                        target.maximum = parsed_number(jsonBuffer.substr(itStart, cursor - itStart));
+                        target.exclusive_max = true;
+                    }
+                    else if (edge_kind==EDGE_KIND_MIN_LENGTH) {
                         std::get<1>(vertices[parentStack.back().vertex_id]).min_length = parsed_uint(jsonBuffer.substr(itStart, cursor - itStart));
                     } else if (edge_kind==EDGE_KIND_MAX_LENGTH) {
                         std::get<1>(vertices[parentStack.back().vertex_id]).max_length = parsed_uint(jsonBuffer.substr(itStart, cursor - itStart));
@@ -1392,6 +1479,167 @@ for (size_t e = 0; e < base_edge_count; ++e) {
             opt_prop_counts[src]++;
         }
     }
+}
+
+// Flatten EDGE_KIND_ALLOF branches (inline objects and $ref definitions) into the owning object
+const size_t pre_allof_edges = edges.size();
+for (size_t e = 0; e < pre_allof_edges; ++e) {
+    if (std::get<2>(edges[e]) != EDGE_KIND_ALLOF) continue;
+
+    const size_t owner_id = std::get<0>(edges[e]);
+    const size_t branch_id = std::get<1>(edges[e]);
+    const auto& branch_obj = std::get<1>(vertices[branch_id]);
+
+    // Resolve source vertex: either the $ref definition target or the inline branch vertex itself
+    size_t source_id = branch_id;
+    if (branch_obj.is_ref && !branch_obj.value.empty()) {
+        for (size_t v = 1; v < vertices.size(); ++v) {
+            const auto& cand = std::get<1>(vertices[v]);
+            if (cand.parent_id == 0 && cand.key == branch_obj.value) {
+                source_id = v;
+                break;
+            }
+        }
+    }
+
+    auto& owner_obj = std::get<1>(vertices[owner_id]);
+    const auto& src_obj = std::get<1>(vertices[source_id]);
+    owner_obj.type_mask = static_cast<SCHEMA_TYPE>(
+        static_cast<uint8_t>(owner_obj.type_mask) | static_cast<uint8_t>(src_obj.type_mask)
+    );
+    if (!src_obj.additional_properties) {
+        owner_obj.additional_properties = false;
+    }
+
+    // Copy outgoing property / patternProperty / additionalProperties edges from source_id to owner_id
+    for (size_t sub = 0; sub < pre_allof_edges; ++sub) {
+        if (std::get<0>(edges[sub]) == source_id) {
+            EDGE_KIND sub_kind = std::get<2>(edges[sub]);
+            if (sub_kind == EDGE_KIND_PROPERTIES ||
+                sub_kind == EDGE_KIND_PATTERN_PROPERTIES ||
+                sub_kind == EDGE_KIND_ADDITIONAL_PROPERTIES) {
+                edges.emplace(owner_id, std::get<1>(edges[sub]), sub_kind, std::get<3>(edges[sub]));
+            }
+        }
+    }
+}
+
+// Lower EDGE_KIND_IF / EDGE_KIND_THEN / EDGE_KIND_ELSE into a two-branch EDGE_KIND_ONEOF pair
+const size_t pre_ite_edges = edges.size();
+const size_t pre_ite_verts = vertices.size();
+for (size_t owner_id = 1; owner_id < pre_ite_verts; ++owner_id) {
+    size_t if_id = 0;
+    size_t then_id = 0;
+    size_t else_id = 0;
+
+    for (size_t e = 0; e < pre_ite_edges; ++e) {
+        if (std::get<0>(edges[e]) != owner_id) continue;
+        EDGE_KIND ek = std::get<2>(edges[e]);
+        if (ek == EDGE_KIND_IF)   if_id   = std::get<1>(edges[e]);
+        if (ek == EDGE_KIND_THEN) then_id = std::get<1>(edges[e]);
+        if (ek == EDGE_KIND_ELSE) else_id = std::get<1>(edges[e]);
+    }
+    if (if_id == 0 || (then_id == 0 && else_id == 0)) continue;
+
+    // Helper to clone a property vertex (and forward its child edges) onto a variant object
+    auto clone_prop_onto = [&](size_t target_obj_id, size_t src_prop_id) -> size_t {
+        size_t new_prop_id = vertices.size();
+        jobject copy_obj = std::get<1>(vertices[src_prop_id]);
+        copy_obj.id = new_prop_id;
+        copy_obj.parent_id = target_obj_id;
+        vertices.emplace(new_prop_id, copy_obj);
+        edges.emplace(target_obj_id, new_prop_id, EDGE_KIND_PROPERTIES, MODE_DATAKEY);
+
+        for (size_t sub = 0; sub < pre_ite_edges; ++sub) {
+            if (std::get<0>(edges[sub]) == src_prop_id) {
+                edges.emplace(new_prop_id, std::get<1>(edges[sub]), std::get<2>(edges[sub]), std::get<3>(edges[sub]));
+            }
+        }
+        return new_prop_id;
+    };
+
+    // Helper to build one variant object by merging base owner_id + optional subschema overlays
+    auto build_variant = [&](size_t overlay_a, size_t overlay_b) -> size_t {
+        size_t var_id = vertices.size();
+        jobject var_obj = std::get<1>(vertices[owner_id]);
+        var_obj.id = var_id;
+        var_obj.parent_id = owner_id;
+        var_obj.key = u8"";
+        var_obj.type_mask = SCHEMA_TYPE_OBJECT;
+        vertices.emplace(var_id, var_obj);
+        edges.emplace(owner_id, var_id, EDGE_KIND_ONEOF, MODE_SCHEMA);
+
+        // 1. Copy base properties from owner_id
+        for (size_t e = 0; e < pre_ite_edges; ++e) {
+            if (std::get<0>(edges[e]) == owner_id && std::get<2>(edges[e]) == EDGE_KIND_PROPERTIES) {
+                clone_prop_onto(var_id, std::get<1>(edges[e]));
+            }
+        }
+
+        // 2. Apply overlay subschemas (`if` + `then`, or `else`)
+        for (size_t ov : {overlay_a, overlay_b}) {
+            if (ov == 0) continue;
+            const auto& ov_obj = std::get<1>(vertices[ov]);
+            if (!ov_obj.additional_properties) {
+                std::get<1>(vertices[var_id]).additional_properties = false;
+            }
+
+            // Apply property-level overrides (const, enum, is_required, or new properties)
+            for (size_t e = 0; e < pre_ite_edges; ++e) {
+                if (std::get<0>(edges[e]) != ov || std::get<2>(edges[e]) != EDGE_KIND_PROPERTIES) continue;
+                size_t ov_prop_id = std::get<1>(edges[e]);
+                const auto& ov_prop = std::get<1>(vertices[ov_prop_id]);
+
+                size_t matched_id = 0;
+                for (size_t ve = 0; ve < edges.size(); ++ve) {
+                    if (std::get<0>(edges[ve]) == var_id && std::get<2>(edges[ve]) == EDGE_KIND_PROPERTIES) {
+                        size_t cand_id = std::get<1>(edges[ve]);
+                        if (std::get<1>(vertices[cand_id]).key == ov_prop.key) {
+                            matched_id = cand_id;
+                            break;
+                        }
+                    }
+                }
+                if (matched_id == 0) {
+                    matched_id = clone_prop_onto(var_id, ov_prop_id);
+                }
+                auto& dst_prop = std::get<1>(vertices[matched_id]);
+                if (ov_prop.is_required) dst_prop.is_required = true;
+                if (!ov_prop.const_value.empty()) {
+                    dst_prop.const_value = ov_prop.const_value;
+                    dst_prop.enum_values.clear();
+                }
+            }
+        }
+        return var_id;
+    };
+
+    size_t then_var = build_variant(if_id, then_id); // Branch 1: `if` + `then`
+    size_t else_var = build_variant(else_id, 0);     // Branch 2: `else` (negates `if` consts)
+
+    // Exclude `if`'s `const_value` from `else_var`'s enum choices so `else` only matches when `if` is false
+    for (size_t e = 0; e < pre_ite_edges; ++e) {
+        if (std::get<0>(edges[e]) != if_id || std::get<2>(edges[e]) != EDGE_KIND_PROPERTIES) continue;
+        const auto& if_prop = std::get<1>(vertices[std::get<1>(edges[e])]);
+        if (if_prop.const_value.empty()) continue;
+
+        for (size_t ve = 0; ve < edges.size(); ++ve) {
+            if (std::get<0>(edges[ve]) != else_var || std::get<2>(edges[ve]) != EDGE_KIND_PROPERTIES) continue;
+            auto& else_prop = std::get<1>(vertices[std::get<1>(edges[ve])]);
+            if (else_prop.key == if_prop.key && !else_prop.enum_values.empty()) {
+                cairns::fixed_stack<enum_literal, 32> filtered{};
+                for (size_t k = 0; k < else_prop.enum_values.size(); ++k) {
+                    if (else_prop.enum_values[k].text != if_prop.const_value) {
+                        filtered.emplace(else_prop.enum_values[k]);
+                    }
+                }
+                else_prop.enum_values = std::move(filtered);
+            }
+        }
+    }
+
+    // Convert owner_id into a pure combinator container so `on_enter` emits `( branch1 | branch2 )`
+    std::get<1>(vertices[owner_id]).type_mask = SCHEMA_TYPE_ANY;
 }
 
 // Materialize GBNF_PROPERTY_SLICE under #0 for objects with > 8 all-optional properties
@@ -1638,12 +1886,12 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
             if(key == u8"enum") return true;
             if(key == u8"const") return true;
             if(key == u8"multipleOf") throw "JSON Schema keyword not implemented: multipleOf";
-            if(key == u8"maximum") throw "JSON Schema keyword not implemented: maximum";
-            if(key == u8"exclusiveMaximum") throw "JSON Schema keyword not implemented: exclusiveMaximum";
-            if(key == u8"minimum") throw "JSON Schema keyword not implemented: minimum";
-            if(key == u8"exclusiveMinimum") throw "JSON Schema keyword not implemented: exclusiveMinimum";
-            if(key == u8"maxLength") true;
-            if(key == u8"minLength") true;
+            if(key == u8"maximum") return true;
+            if(key == u8"exclusiveMaximum") return true;
+            if(key == u8"minimum") return true;
+            if(key == u8"exclusiveMinimum") return true;
+            if(key == u8"maxLength") return true;
+            if(key == u8"minLength") return true;
             if(key == u8"pattern") return true;
             if(key == u8"format") return true;
             if(key == u8"contentMediaType") throw "JSON Schema keyword not implemented: contentMediaType";
@@ -1670,13 +1918,13 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
             if(key == u8"dependentRequired") throw "JSON Schema keyword not implemented: dependentRequired";
             if(key == u8"dependentSchemas") throw "JSON Schema keyword not implemented: dependentSchemas";
             if(key == u8"dependencies") throw "JSON Schema keyword not implemented: dependencies";
-            if(key == u8"allOf") throw "JSON Schema keyword not implemented: allOf";
+            if(key == u8"allOf") return true;
             if(key == u8"anyOf") return true;
             if(key == u8"oneOf") return true;
             if(key == u8"not") throw "JSON Schema keyword not implemented: not";
-            if(key == u8"if") throw "JSON Schema keyword not implemented: if";
-            if(key == u8"then") throw "JSON Schema keyword not implemented: then";
-            if(key == u8"else") throw "JSON Schema keyword not implemented: else";
+            if(key == u8"if") return true;
+            if(key == u8"then") return true;
+            if(key == u8"else") return true;
             if(key.starts_with(u8"x-")) return true;
             return false;
         };
@@ -1749,6 +1997,30 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
         constexpr size_t parsed_uint(std::u8string_view num_sv){
             size_t val = 0; for (char8_t c : num_sv) val = val * 10 + (c - u8'0');
             return val;
+        }
+
+        constexpr double parsed_number(std::u8string_view num_sv) noexcept {
+            bool neg = false;
+            size_t i = 0;
+            if (i < num_sv.size() && num_sv[i] == u8'-') {
+                neg = true;
+                ++i;
+            }
+            double val = 0.0;
+            while (i < num_sv.size() && num_sv[i] >= u8'0' && num_sv[i] <= u8'9') {
+                val = val * 10.0 + static_cast<double>(num_sv[i] - u8'0');
+                ++i;
+            }
+            if (i < num_sv.size() && num_sv[i] == u8'.') {
+                ++i;
+                double frac = 0.1;
+                while (i < num_sv.size() && num_sv[i] >= u8'0' && num_sv[i] <= u8'9') {
+                    val += static_cast<double>(num_sv[i] - u8'0') * frac;
+                    frac *= 0.1;
+                    ++i;
+                }
+            }
+            return neg ? -val : val;
         }
 
         constexpr bool is_metadata_only_keyword(std::u8string_view key){

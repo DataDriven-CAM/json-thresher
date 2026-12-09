@@ -871,4 +871,113 @@ TEST_CASE("GBNF: definitions before root type and properties") {
     CHECK_FALSE(validate_gbnf(gbnfView, R"({"version": "1.0.0"})"));
 }
 
+TEST_CASE("GBNF: minimum and maximum numeric bounds") {
+    static constexpr std::u8string_view sample_schema = u8R"({
+  "$schema": "https://json-schema.org",
+  "type": "object",
+  "properties": {
+    "port": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+    },
+    "retries": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "ratio": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    }
+  },
+  "required": ["port", "retries", "ratio"],
+  "additionalProperties": false
+})";
+
+    sylvanmats::metaphrase::GBackusNaurFormation<sample_schema.size()> gBackusNaurFormation{};
+    static constexpr auto gbnf = gBackusNaurFormation(sample_schema);
+    constexpr std::string_view gbnfView = gbnf.view();
+    std::cout << gbnfView << std::endl;
+
+    target_test_environment();
+    CHECK(validate_gbnf(gbnfView, R"({"port": 8080, "retries": 0, "ratio": 0.75})"));
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({"port": -1, "retries": 0, "ratio": 0.5})"));
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({"port": 8080, "retries": -2, "ratio": 0.5})"));
+}
+
+TEST_CASE("GBNF: allOf object composition") {
+    static constexpr std::u8string_view sample_schema = u8R"({
+  "$schema": "https://json-schema.org",
+  "definitions": {
+    "identifiable": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" }
+      },
+      "required": ["id"]
+    },
+    "timestamped": {
+      "type": "object",
+      "properties": {
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["createdAt"]
+    }
+  },
+  "allOf": [
+    { "$ref": "#/definitions/identifiable" },
+    { "$ref": "#/definitions/timestamped" },
+    {
+      "type": "object",
+      "properties": {
+        "label": { "type": "string" }
+      }
+    }
+  ]
+})";
+
+    sylvanmats::metaphrase::GBackusNaurFormation<sample_schema.size()> gBackusNaurFormation{};
+    static constexpr auto gbnf = gBackusNaurFormation(sample_schema);
+    constexpr std::string_view gbnfView = gbnf.view();
+    std::cout << gbnfView << std::endl;
+
+    target_test_environment();
+    CHECK(validate_gbnf(gbnfView, R"({"id": "node-1", "createdAt": "2026-12-07T23:00:00Z"})"));
+    CHECK(validate_gbnf(gbnfView, R"({"id": "node-1", "createdAt": "2026-12-07T23:00:00Z", "label": "root"})"));
+}
+
+TEST_CASE("GBNF: if-then-else conditional branching") {
+    static constexpr std::u8string_view sample_schema = u8R"({
+  "$schema": "https://json-schema.org",
+  "type": "object",
+  "properties": {
+    "kind": { "enum": ["local", "remote"] },
+    "path": { "type": "string" },
+    "url":  { "type": "string", "format": "uri" }
+  },
+  "required": ["kind"],
+  "if": {
+    "properties": { "kind": { "const": "remote" } }
+  },
+  "then": {
+    "required": ["url"]
+  },
+  "else": {
+    "required": ["path"]
+  }
+})";
+
+    sylvanmats::metaphrase::GBackusNaurFormation<sample_schema.size()> gBackusNaurFormation{};
+    static constexpr auto gbnf = gBackusNaurFormation(sample_schema);
+    constexpr std::string_view gbnfView = gbnf.view();
+    std::cout << gbnfView << std::endl;
+
+    target_test_environment();
+    CHECK(validate_gbnf(gbnfView, R"({"kind": "remote", "url": "https://github.com"})"));
+    CHECK(validate_gbnf(gbnfView, R"({"kind": "local", "path": "packages/winnow"})"));
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({"kind": "remote", "path": "packages/winnow"})")); // remote requires "url", not "path"
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({"kind": "local", "url": "https://example.com"})"));  // local requires "path", not "url"
+}
+
 }
