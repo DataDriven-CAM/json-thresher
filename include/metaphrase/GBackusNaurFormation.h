@@ -614,6 +614,8 @@ struct object_emit_state {
                 obj_stack.emplace(0, false, false, 0, out.size(), prim_bits != 0);
             }
         } else if (has_type(obj.type_mask, SCHEMA_TYPE_ARRAY)) {
+            const uint8_t prim_bits = static_cast<uint8_t>(obj.type_mask) & ~(SCHEMA_TYPE_OBJECT | SCHEMA_TYPE_ARRAY);
+            if (prim_bits != 0) out += "( ";
             out += "\"[\" ws ";
             const size_t min_i = obj.min_items.value_or(0);
             const bool allow_empty = (min_i == 0) && !obj.has_contains && (!obj.max_items.has_value() || *obj.max_items > 0);
