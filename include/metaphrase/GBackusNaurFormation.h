@@ -275,6 +275,10 @@ namespace sylvanmats::metaphrase{
         std::optional<double> maximum{};
         bool exclusive_min = false;
         bool exclusive_max = false;
+        bool has_contains = false;
+        [[=cairns::skip_print{}]]std::optional<size_t> min_properties{};
+        [[=cairns::skip_print{}]]std::optional<size_t> max_properties{};
+        [[=cairns::skip_print{}]]std::u8string_view anchor{};
 
         constexpr void append_enum_literal(std::u8string_view literal, bool is_string) noexcept {
             if (enum_values.size() < 32) {
@@ -318,6 +322,8 @@ struct array_emit_state {
     bool has_items_child = false;
     std::optional<size_t> min_items{};
     std::optional<size_t> max_items{};
+    size_t contains_start = 0, contains_end = 0;
+    bool has_contains = false;
 };
 
 template <size_t AccumulatorSize, size_t MaxDepth = 128>
@@ -340,6 +346,8 @@ struct object_emit_state {
     size_t current_opt_start = 0;
     std::array<prop_span, 128> opt_spans{};
     size_t opt_count = 0;
+    size_t prop_name_start = 0, prop_name_end = 0;
+    bool has_prop_names = false;
 };
 
     cairns::fixed_stack<object_emit_state, MaxDepth> obj_stack{};
@@ -606,12 +614,9 @@ struct object_emit_state {
                 obj_stack.emplace(0, false, false, 0, out.size(), prim_bits != 0);
             }
         } else if (has_type(obj.type_mask, SCHEMA_TYPE_ARRAY)) {
-            if (prim_bits != 0) {
-                out += "( ";
-            }
             out += "\"[\" ws ";
             const size_t min_i = obj.min_items.value_or(0);
-            const bool allow_empty = (min_i == 0) && (!obj.max_items.has_value() || *obj.max_items > 0);
+            const bool allow_empty = (min_i == 0) && !obj.has_contains && (!obj.max_items.has_value() || *obj.max_items > 0);
             if (obj.additional_items && allow_empty) {
                 out += "( ";
             }
@@ -627,12 +632,18 @@ struct object_emit_state {
         size_t /*edge_idx*/, size_t /*total_edges*/
     ) noexcept {
         incoming_edge = std::get<2>(e_data);
-        if (incoming_edge == EDGE_KIND_ALLOF || incoming_edge == EDGE_KIND_IF || incoming_edge == EDGE_KIND_THEN || incoming_edge == EDGE_KIND_ELSE) {
+        if (incoming_edge == EDGE_KIND_ALLOF || incoming_edge == EDGE_KIND_IF || incoming_edge == EDGE_KIND_THEN || incoming_edge == EDGE_KIND_ELSE || incoming_edge == EDGE_KIND_DEPENDENT_REQUIRED || incoming_edge == EDGE_KIND_NOT
+                ) {
             return cairns::dfs_control::prune_branch;
         }
         if (incoming_edge == EDGE_KIND_PROPERTIES && u < vertices.size() &&
             std::get<1>(vertices[u]).type_mask == SCHEMA_TYPE_ANY) {
             return cairns::dfs_control::prune_branch;
+        }
+        if (incoming_edge == EDGE_KIND_CONTAINS && !array_stack.empty()) {
+            array_stack.back().contains_start = out.size();
+        } else if (incoming_edge == EDGE_KIND_PROPERTY_NAMES && !obj_stack.empty()) {
+            obj_stack.back().prop_name_start = out.size();
         }
         if (incoming_edge == EDGE_KIND::EDGE_KIND_PROPERTIES &&
             v < vertices.size() && std::get<1>(vertices[v]).is_sliced &&
@@ -688,6 +699,14 @@ struct object_emit_state {
             edge_stack.pop();
         }
 
+        if (entered_via == EDGE_KIND::EDGE_KIND_PROPERTY_NAMES && !obj_stack.empty()) {
+            obj_stack.back().prop_name_end = out.size();
+            obj_stack.back().has_prop_names = true;
+        } else if (entered_via == EDGE_KIND::EDGE_KIND_CONTAINS && !array_stack.empty()) {
+            array_stack.back().contains_end = out.size();
+            array_stack.back().has_contains = true;
+        }
+        
         if (!combinator_stack.empty()) {
             size_t branches = combinator_stack.back();
             combinator_stack.pop();
@@ -697,17 +716,100 @@ struct object_emit_state {
         }
 
         if(entered_via == EDGE_KIND_PATTERN_PROPERTIES)return;
+        if (entered_via == EDGE_KIND_CONTAINS && !array_stack.empty()) {
+            array_stack.back().contains_end = out.size();
+            array_stack.back().has_contains = true;
+        } else if (entered_via == EDGE_KIND_PROPERTY_NAMES && !obj_stack.empty()) {
+            obj_stack.back().prop_name_end = out.size();
+            obj_stack.back().has_prop_names = true;
+        }
         // Close object or array container
         if (has_type(obj.type_mask, SCHEMA_TYPE_OBJECT)) {
             if (!(child_count == 0 && obj.additional_properties)) {
                 if (!obj_stack.empty()) {
                 object_emit_state& st = obj_stack.back();
-                    if (st.has_add_prop_schema && st.add_prop_start <= out.size()) {
-                        std::string_view val_rule = out.view().substr(st.add_prop_start, out.size() - st.add_prop_start);
-                        out += " ( \",\" ws string ws \":\" ws ";
-                        out += val_rule;
+                if (st.has_add_prop_schema && st.add_prop_start <= out.size()) {
+                    if (obj.min_properties.has_value() || obj.max_properties.has_value()) {
+                        const size_t min_p = obj.min_properties.value_or(0);
+                        const bool has_max_p = obj.max_properties.has_value();
+                        const size_t max_p = obj.max_properties.value_or(0);
+
+                        cairns::fixed_string<512> val_buf{};
+                        val_buf += out.view().substr(st.add_prop_start, out.size() - st.add_prop_start);
+                        cairns::fixed_string<512> key_buf{};
+                        if (st.has_prop_names && st.prop_name_end > st.prop_name_start) {
+                            key_buf += out.view().substr(st.prop_name_start, st.prop_name_end - st.prop_name_start);
+                            out.length = st.prop_name_start;
+                        } else {
+                            key_buf += "string";
+                            out.length = st.props_start;
+                        }
+
+                        if (has_max_p && max_p == 0) {
+                            // maxProperties: 0 -> empty object "{}"
+                        } else if (min_p == 0) {
+                            out += "( ";
+                            out += key_buf.view();
+                            out += " ws \":\" ws ";
+                            out += val_buf.view();
+                            for (size_t k = 1; k < max_p; ++k) {
+                                out += " ( \",\" ws ";
+                                out += key_buf.view();
+                                out += " ws \":\" ws ";
+                                out += val_buf.view();
+                                out += " )?";
+                            }
+                            out += " )?";
+                        } else {
+                            out += key_buf.view();
+                            out += " ws \":\" ws ";
+                            out += val_buf.view();
+                            for (size_t k = 1; k < min_p; ++k) {
+                                out += " \",\" ws ";
+                                out += key_buf.view();
+                                out += " ws \":\" ws ";
+                                out += val_buf.view();
+                            }
+                            if (!has_max_p) {
+                                out += " ( \",\" ws ";
+                                out += key_buf.view();
+                                out += " ws \":\" ws ";
+                                out += val_buf.view();
+                                out += " )*";
+                            } else {
+                                for (size_t k = min_p; k < max_p; ++k) {
+                                    out += " ( \",\" ws ";
+                                    out += key_buf.view();
+                                    out += " ws \":\" ws ";
+                                    out += val_buf.view();
+                                    out += " )?";
+                                }
+                            }
+                        }
+                    } else {
+                        cairns::fixed_string<512> val_buf{};
+                        val_buf += out.view().substr(st.add_prop_start, out.size() - st.add_prop_start);
+
+                        cairns::fixed_string<512> key_buf{};
+                        if (st.has_prop_names && st.prop_name_end > st.prop_name_start) {
+                            key_buf += out.view().substr(st.prop_name_start, st.prop_name_end - st.prop_name_start);
+                            out.length = st.prop_name_start;
+                            out += "( ";
+                            out += key_buf.view();
+                            out += " ws \":\" ws ";
+                            out += val_buf.view();
+                        } else {
+                            key_buf += "string";
+                        }
+
+                        out += " ( \",\" ws ";
+                        out += key_buf.view();
+                        out += " ws \":\" ws ";
+                        out += val_buf.view();
                         out += " )* )?";
                     }
+                }
+
                     if (!st.has_required_before && st.opt_count > 0) {
                         cairns::fixed_string<AccumulatorSize> tmp{};
                         const size_t n = st.opt_count;
@@ -790,6 +892,27 @@ struct object_emit_state {
                     break;
                 }
 
+                // Array `contains` constraint: at least one element must match `contains`
+                if (st.has_contains && st.contains_end > st.contains_start) {
+                    cairns::fixed_string<1024> item_buf{};
+                    if (st.has_items_child && st.contains_start > st.item_start) {
+                        item_buf += out.view().substr(st.item_start, st.contains_start - st.item_start);
+                    } else {
+                        item_buf += "value";
+                    }
+                    cairns::fixed_string<1024> contains_buf{};
+                    contains_buf += out.view().substr(st.contains_start, st.contains_end - st.contains_start);
+
+                    out.length = st.item_start;
+                    out += "( ";
+                    out += item_buf.view();
+                    out += " \",\" ws )* ";
+                    out += contains_buf.view();
+                    out += " ( \",\" ws ";
+                    out += item_buf.view();
+                    out += " )* ws \"]\"";
+                    break;
+                }
                 // Fast path: default unbounded array (minItems == 0, no maxItems)
                 if (min_i == 0 && !has_max) {
                     if (child_count == 0 || st.item_start >= out.size()) {
@@ -1004,7 +1127,7 @@ struct object_emit_state {
                         parent_id = 0;          // Attach defintion rules directly to #0 (sibling of #1 root!)
                         //edge_kind = EDGE_KIND_AST;
                     }
-                    SCHEMA_CONTEXT schemaContext=(edge_kind == EDGE_KIND_PATTERN_PROPERTIES) ? MODE_REGEXKEY : (edge_kind==EDGE_KIND_PROPERTIES) ? MODE_DATAKEY : MODE_SCHEMA;
+                    SCHEMA_CONTEXT schemaContext=(edge_kind == EDGE_KIND_PATTERN_PROPERTIES) ? MODE_REGEXKEY : (edge_kind==EDGE_KIND_PROPERTIES || edge_kind==EDGE_KIND_DEPENDENT_REQUIRED) ? MODE_DATAKEY : MODE_SCHEMA;
                     const bool is_literal_key_mode = (schemaContext == MODE_DATAKEY || schemaContext == MODE_REGEXKEY);
                     const bool creates_vertex = is_schema_object(current_key) &&
                         (is_literal_key_mode ||
@@ -1017,14 +1140,23 @@ struct object_emit_state {
                         parentStack.back().edge_kind == EDGE_KIND_IF ||
                         parentStack.back().edge_kind == EDGE_KIND_THEN ||
                         parentStack.back().edge_kind == EDGE_KIND_ELSE ||
+                        parentStack.back().edge_kind == EDGE_KIND_DEPENDENT_REQUIRED ||
+                        parentStack.back().edge_kind == EDGE_KIND_PROPERTY_NAMES ||
+                        parentStack.back().edge_kind == EDGE_KIND_CONTAINS ||
+                        parentStack.back().edge_kind == EDGE_KIND_NOT ||
                         !is_schema_keyword(current_key));
                     const bool in_literal_container = !parentStack.empty() &&
                             (parentStack.back().edge_kind == EDGE_KIND_PROPERTIES ||
-                            parentStack.back().edge_kind == EDGE_KIND_PATTERN_PROPERTIES);
+                            parentStack.back().edge_kind == EDGE_KIND_PATTERN_PROPERTIES||
+                            parentStack.back().edge_kind == EDGE_KIND_DEPENDENT_REQUIRED);
 
                     if(edge_kind==EDGE_KIND_DEFINITIONS){
                         parentStack.emplace(size_t{0}, parentStack.size(), EDGE_KIND_DEFINITIONS, MODE_SCHEMA, false, false);
-                    } else if (creates_vertex && (in_literal_container || !is_metadata_only_keyword(current_key))) {
+                    }
+                    // else if(edge_kind==EDGE_KIND_DEPENDENT_REQUIRED || edge_kind==EDGE_KIND_DEPENDENT_SCHEMAS){
+                    //     parentStack.emplace(parentStack.back().vertex_id, parentStack.back().depth, edge_kind, schemaContext, false);
+                    // }
+                    else if (creates_vertex && (in_literal_container || !is_metadata_only_keyword(current_key))) {
                         vertices.emplace(idx1, jobject{.obj_type = JSON_OBJECT, .context = schemaContext, .id = idx1, .parent_id = parent_id, .key = current_key, .value = jsonBuffer.substr(cursor, 1), .depth = parentStack.size()});
                         if (idx1 > 0) {
                             edges.emplace(parent_id, idx1, edge_kind, schemaContext);
@@ -1032,9 +1164,13 @@ struct object_emit_state {
                                 ref_table.insert(current_key, idx1);
                                 rule_symbol_names[idx1] = current_key;
                             }
+                            if(edge_kind == EDGE_KIND_CONTAINS){
+                                std::get<1>(vertices[parent_id]).has_contains = true;                                
+                            }
                         }
                         parentStack.emplace(idx1, parentStack.size(), EDGE_KIND_AST, MODE_SCHEMA, true);
-                    } else {
+                    }
+                    else {
                         parentStack.emplace(parentStack.back().vertex_id, parentStack.back().depth, edge_kind, schemaContext, false);
                     }
                     keyStart = 0;
@@ -1119,7 +1255,14 @@ struct object_emit_state {
                     }*/
                     // keyStart = 0;
                     // keyEnd = 0;
-                    if(is_literal_key_mode || edge_kind == EDGE_KIND_PREFIX_ITEMS || !is_schema_keyword(current_key))
+                    if(edge_kind == EDGE_KIND_DEPENDENT_REQUIRED){
+                        std::get<1>(vertices.back()).key=current_key;
+                        vertices.emplace(idx1, jobject{.obj_type=JSON_ARRAY, .id=idx1, .parent_id=parent_id, .key=current_key, .value=jsonBuffer.substr(cursor, 1), .depth=parentStack.size()});
+                        if(vertices.size()>1){
+                            edges.emplace(parent_id, idx1, parentStack.back().edge_kind, schemaContext);
+                        }
+                    }
+                    /*else*/ if(is_literal_key_mode || edge_kind == EDGE_KIND_PREFIX_ITEMS || !is_schema_keyword(current_key))
                         parentStack.emplace(std::get<1>(vertices.back()).id, parentStack.size(), edge_kind, schemaContext, is_schema_object(current_key), true);
                     else if(edge_kind == EDGE_KIND_ALLOF || edge_kind == EDGE_KIND_IF || edge_kind == EDGE_KIND_THEN || edge_kind == EDGE_KIND_ELSE){
                         parentStack.emplace(parentStack.back().vertex_id, parentStack.back().depth, edge_kind, parentStack.back().context, parentStack.back().is_schema_object, true);
@@ -1159,7 +1302,7 @@ struct object_emit_state {
                         size_t idx1 = vertices.size();
                         std::u8string_view current_key = (keyEnd > keyStart) ? jsonBuffer.substr(keyStart, keyEnd - keyStart) : u8"";
                         EDGE_KIND edge_kind=getEdgeKind(std::get<1>(vertices[parentStack.back().vertex_id]).key);
-                        if(parentStack.back().edge_kind==EDGE_KIND_REQUIRED || parentStack.back().edge_kind==EDGE_KIND_TYPE || parentStack.back().edge_kind==EDGE_KIND_ENUM)
+                        if(parentStack.back().edge_kind==EDGE_KIND_REQUIRED || parentStack.back().edge_kind==EDGE_KIND_TYPE || parentStack.back().edge_kind==EDGE_KIND_ENUM || parentStack.back().edge_kind==EDGE_KIND_DEPENDENT_REQUIRED)
                         edge_kind=parentStack.back().edge_kind;
                         size_t parent_id=parentStack.empty() ? 0 : parentStack.back().vertex_id;
                         SCHEMA_CONTEXT schemaContext=(!parentStack.empty() && std::get<1>(vertices[parentStack.back().vertex_id]).key==u8"properties") ? MODE_DATAKEY : MODE_SCHEMA;
@@ -1180,7 +1323,7 @@ struct object_emit_state {
                                 std::get<1>(vertices[parentStack.back().vertex_id]).is_array = true;
                             }
                         }
-                        else if(edge_kind==EDGE_KIND_ENUM){
+                        else if(edge_kind==EDGE_KIND_ENUM || EDGE_KIND_DEPENDENT_REQUIRED){
                             std::get<1>(vertices[parentStack.back().vertex_id]).append_enum_literal(jsonBuffer.substr(startOffset, cursor - startOffset), true);
                         }
                         // else if(edge_kind==EDGE_KIND_ALLOF){
@@ -1195,7 +1338,12 @@ struct object_emit_state {
                         keyEnd = 0;
                     }
                     else if(!hitColon){
-                        if (!parentStack.empty() && (parentStack.back().is_array)) {
+                        if(parentStack.size()>1 && parentStack[parentStack.size()-2].edge_kind == EDGE_KIND_DEPENDENT_REQUIRED){
+                                std::u8string_view current_key = (keyEnd > keyStart) ? jsonBuffer.substr(keyStart, keyEnd - keyStart) : u8"";
+                                std::get<1>(vertices.back()).key=jsonBuffer.substr(startOffset, cursor - startOffset);
+                                std::get<1>(vertices.back()).append_enum_literal(jsonBuffer.substr(startOffset, cursor - startOffset), true);
+                        }
+                        else if (!parentStack.empty() && (parentStack.back().is_array)) {
                             if(parentStack.back().edge_kind == EDGE_KIND_REQUIRED){
                                 pendingRequired.emplace(
                                     parentStack.back().vertex_id,
@@ -1203,6 +1351,10 @@ struct object_emit_state {
                                 );
                             } else if (parentStack.back().edge_kind == EDGE_KIND_TYPE) {
                                 std::get<1>(vertices[parentStack.back().vertex_id]).type_mask |= parse_schema_type_token(jsonBuffer.substr(startOffset, cursor - startOffset));
+                            } else if (parentStack.size()>1 && parentStack[parentStack.size()-1].edge_kind == EDGE_KIND_DEPENDENT_REQUIRED) {
+                                std::u8string_view current_key = (keyEnd > keyStart) ? jsonBuffer.substr(keyStart, keyEnd - keyStart) : u8"";
+                                std::get<1>(vertices[parentStack[parentStack.size()-1].vertex_id]).key=current_key;
+                                std::get<1>(vertices[parentStack[parentStack.size()-1].vertex_id]).append_enum_literal(jsonBuffer.substr(startOffset, cursor - startOffset), true);
                             } else if (parentStack.back().edge_kind == EDGE_KIND_ENUM) {
                                 std::get<1>(vertices[parentStack.back().vertex_id]).append_enum_literal(jsonBuffer.substr(startOffset, cursor - startOffset), true);
                             }
@@ -1241,7 +1393,13 @@ struct object_emit_state {
                             else if(!is_literal_key_mode && edge_kind==EDGE_KIND_ITEMS){
                                 parentStack.back().edge_kind=edge_kind;
                             }
+                            else if(!is_literal_key_mode && edge_kind==EDGE_KIND_NOT){
+                                parentStack.back().edge_kind=edge_kind;
+                            }
                             else if((edge_kind==EDGE_KIND_IF || edge_kind==EDGE_KIND_THEN || edge_kind==EDGE_KIND_ELSE)){
+                                parentStack.back().edge_kind=edge_kind;
+                            }
+                            else if((edge_kind==EDGE_KIND_DEPENDENT_REQUIRED || edge_kind==EDGE_KIND_DEPENDENT_SCHEMAS)){
                                 parentStack.back().edge_kind=edge_kind;
                             }
                             else if(is_literal_key_mode && (edge_kind==EDGE_KIND_PROPERTIES || edge_kind==EDGE_KIND_PATTERN_PROPERTIES)){
@@ -1258,7 +1416,7 @@ struct object_emit_state {
                         }
                         EDGE_KIND edge_kind=getEdgeKind(current_key);
                         size_t parent_id=parentStack.empty() ? 0 : parentStack.back().vertex_id;
-                        SCHEMA_CONTEXT schemaContext=(current_key==u8"patternProperties") ? MODE_REGEXKEY : (!parentStack.empty() && current_key==u8"properties") ? MODE_DATAKEY : MODE_SCHEMA;
+                        SCHEMA_CONTEXT schemaContext=(current_key==u8"patternProperties") ? MODE_REGEXKEY : (!parentStack.empty() && (current_key==u8"properties" || current_key==u8"dependentRequired")) ? MODE_DATAKEY : MODE_SCHEMA;
                         const bool is_literal_key_mode = (schemaContext == MODE_DATAKEY || schemaContext == MODE_REGEXKEY);
                         if (edge_kind!=EDGE_KIND_PROPERTIES && (current_key == u8"$schema" || current_key == u8"$id" || current_key == u8"$comment" || current_key == u8"title" || current_key == u8"description"
                               || current_key == u8"tsType" || current_key == u8"examples" || current_key == u8"vocabulary" || current_key == u8"default" || current_key.starts_with(u8"x-"))) {
@@ -1334,20 +1492,35 @@ struct object_emit_state {
                             }
                             continue;
                         }
-                        if(edge_kind==EDGE_KIND_REF){
-                            std::u8string_view ref_sv = jsonBuffer.substr(startOffset, cursor - startOffset);
+                        if(current_key == u8"$anchor"){
+                            std::get<1>(vertices[parentStack.back().vertex_id]).anchor = jsonBuffer.substr(startOffset, cursor - startOffset);
+                        }
+                        if (edge_kind == EDGE_KIND_REF) {
+                            auto ref_sv = jsonBuffer.substr(startOffset, cursor - startOffset);
                             if (ref_sv.starts_with(u8"#/definitions/")) {
                                 std::get<1>(vertices[parentStack.back().vertex_id]).value = ref_sv.substr(14);
                             } else if (ref_sv.starts_with(u8"#/$defs/")) {
                                 std::get<1>(vertices[parentStack.back().vertex_id]).value = ref_sv.substr(8);
                             } else if (ref_sv == u8"#") {
                                 std::get<1>(vertices[parentStack.back().vertex_id]).value = u8"root";
+                            } else if (ref_sv.starts_with(u8"#")) {
+                                // Anchor ref (e.g. "#nodeAnchor") -> resolve to matching vertex's rule name (`key`)
+                                std::u8string_view target_anchor = ref_sv.substr(1);
+                                std::u8string_view resolved = u8"value";
+                                for (size_t v = 1; v < vertices.size(); ++v) {
+                                    const auto& cand = std::get<1>(vertices[v]);
+                                    if (cand.anchor == target_anchor && !cand.key.empty()) {
+                                        resolved = cand.key;
+                                        break;
+                                    }
+                                }
+                                std::get<1>(vertices[parentStack.back().vertex_id]).value = resolved;
                             } else {
-                                // External schema URI (e.g. "https://www.schemastore.org/prettierrc.json") -> generic JSON `value`
+                                // External schema URI -> generic JSON `value`
                                 std::get<1>(vertices[parentStack.back().vertex_id]).value = u8"value";
                             }
-                            std::get<1>(vertices[parentStack.back().vertex_id]).is_ref=true;
-                            parentStack.back().edge_kind=edge_kind;
+                            std::get<1>(vertices[parentStack.back().vertex_id]).is_ref = true;
+                            parentStack.back().edge_kind = edge_kind;
                         }
                         else if(edge_kind==EDGE_KIND_REQUIRED){
                             size_t owner_id = parentStack.back().vertex_id;
@@ -1379,6 +1552,11 @@ struct object_emit_state {
                             parentStack.back().edge_kind=edge_kind;
                             std::get<1>(vertices[parentStack.back().vertex_id]).append_enum_literal(jsonBuffer.substr(startOffset, cursor - startOffset), true);
                         }
+                        // else if ( std::get<2>(edges.back()) == EDGE_KIND_DEPENDENT_REQUIRED) {
+                        //     std::get<1>(vertices[parentStack.back().vertex_id]).key=current_key;
+                        //     std::get<1>(vertices[parentStack.back().vertex_id]).append_enum_literal(jsonBuffer.substr(startOffset, cursor - startOffset), true);
+                        //     std::get<3>(edges.back())=MODE_DATAKEY;
+                        // }
                         else if(is_literal_key_mode || edge_kind==EDGE_KIND_PROPERTIES || edge_kind==EDGE_KIND_PATTERN_PROPERTIES || edge_kind==EDGE_KIND_REF || edge_kind==EDGE_KIND_TYPE || !is_schema_keyword(current_key)){
                             vertices.emplace(idx1, jobject{.obj_type=JSON_STRING, .context=schemaContext, .id=idx1, .parent_id=parent_id, .key=current_key, .value=jsonBuffer.substr(startOffset, cursor - startOffset), .depth=parentStack.size()});
                             edges.emplace(parent_id, idx1, edge_kind, schemaContext);
@@ -1432,6 +1610,11 @@ struct object_emit_state {
                     }
                     else if (edge_kind==EDGE_KIND_MAX_ITEMS) {
                         std::get<1>(vertices[parentStack.back().vertex_id]).max_items = parsed_uint(jsonBuffer.substr(itStart, cursor - itStart));
+                    }
+                    else if (edge_kind==EDGE_KIND_MIN_PROPERTIES) {
+                        std::get<1>(vertices[parentStack.back().vertex_id]).min_properties = parsed_uint(jsonBuffer.substr(itStart, cursor - itStart));
+                    } else if (edge_kind==EDGE_KIND_MAX_PROPERTIES) {
+                        std::get<1>(vertices[parentStack.back().vertex_id]).max_properties = parsed_uint(jsonBuffer.substr(itStart, cursor - itStart));
                     }
                     else if(hitPeriod){
                         size_t idx1 = vertices.size();
@@ -1522,6 +1705,91 @@ for (size_t e = 0; e < pre_allof_edges; ++e) {
             }
         }
     }
+}
+
+// Lower EDGE_KIND_DEPENDENT_REQUIRED into a two-branch EDGE_KIND_ONEOF pair
+const size_t pre_dep_edges = edges.size();
+const size_t pre_dep_verts = vertices.size();
+for (size_t owner_id = 1; owner_id < pre_dep_verts; ++owner_id) {
+    size_t dep_id = 0;
+    for (size_t e = 0; e < pre_dep_edges; ++e) {
+        if (std::get<0>(edges[e]) == owner_id &&
+            std::get<2>(edges[e]) == EDGE_KIND_DEPENDENT_REQUIRED) {
+            dep_id = std::get<1>(edges[e]);
+            break;
+        }
+    }
+    if (dep_id == 0) continue;
+
+    const auto& dep_obj = std::get<1>(vertices[dep_id]);
+    const std::u8string_view trigger_key = dep_obj.key;
+
+    auto clone_prop_onto = [&](size_t target_obj_id, size_t src_prop_id) -> size_t {
+        size_t new_prop_id = vertices.size();
+        jobject copy_obj = std::get<1>(vertices[src_prop_id]);
+        copy_obj.id = new_prop_id;
+        copy_obj.parent_id = target_obj_id;
+        vertices.emplace(new_prop_id, copy_obj);
+        edges.emplace(target_obj_id, new_prop_id, EDGE_KIND_PROPERTIES, MODE_DATAKEY);
+
+        for (size_t sub = 0; sub < pre_dep_edges; ++sub) {
+            if (std::get<0>(edges[sub]) == src_prop_id) {
+                edges.emplace(new_prop_id, std::get<1>(edges[sub]), std::get<2>(edges[sub]), std::get<3>(edges[sub]));
+            }
+        }
+        return new_prop_id;
+    };
+
+    // Branch 1: `trigger_key` IS present -> both `trigger_key` and all `dep_obj.enum_values` become required
+    size_t with_dep_id = vertices.size();
+    {
+        jobject v_obj = std::get<1>(vertices[owner_id]);
+        v_obj.id = with_dep_id;
+        v_obj.parent_id = owner_id;
+        v_obj.key = u8"";
+        v_obj.type_mask = SCHEMA_TYPE_OBJECT;
+        vertices.emplace(with_dep_id, v_obj);
+        edges.emplace(owner_id, with_dep_id, EDGE_KIND_ONEOF, MODE_SCHEMA);
+
+        for (size_t e = 0; e < pre_dep_edges; ++e) {
+            if (std::get<0>(edges[e]) == owner_id && std::get<2>(edges[e]) == EDGE_KIND_PROPERTIES) {
+                size_t cloned_id = clone_prop_onto(with_dep_id, std::get<1>(edges[e]));
+                auto& cloned_prop = std::get<1>(vertices[cloned_id]);
+                if (cloned_prop.key == trigger_key) {
+                    cloned_prop.is_required = true;
+                }
+                for (size_t k = 0; k < dep_obj.enum_values.size(); ++k) {
+                    if (cloned_prop.key == dep_obj.enum_values[k].text) {
+                        cloned_prop.is_required = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Branch 2: `trigger_key` is ABSENT -> omit `trigger_key` from properties
+    size_t without_dep_id = vertices.size();
+    {
+        jobject v_obj = std::get<1>(vertices[owner_id]);
+        v_obj.id = without_dep_id;
+        v_obj.parent_id = owner_id;
+        v_obj.key = u8"";
+        v_obj.type_mask = SCHEMA_TYPE_OBJECT;
+        vertices.emplace(without_dep_id, v_obj);
+        edges.emplace(owner_id, without_dep_id, EDGE_KIND_ONEOF, MODE_SCHEMA);
+
+        for (size_t e = 0; e < pre_dep_edges; ++e) {
+            if (std::get<0>(edges[e]) == owner_id && std::get<2>(edges[e]) == EDGE_KIND_PROPERTIES) {
+                size_t src_prop_id = std::get<1>(edges[e]);
+                if (std::get<1>(vertices[src_prop_id]).key != trigger_key) {
+                    clone_prop_onto(without_dep_id, src_prop_id);
+                }
+            }
+        }
+    }
+
+    // Convert `owner_id` into a pure combinator container so `on_enter` emits `( branch1 | branch2 )`
+    std::get<1>(vertices[owner_id]).type_mask = SCHEMA_TYPE_ANY;
 }
 
 // Lower EDGE_KIND_IF / EDGE_KIND_THEN / EDGE_KIND_ELSE into a two-branch EDGE_KIND_ONEOF pair
@@ -1868,7 +2136,7 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
             if(key == u8"$schema") return true;
             if(key == u8"$id") return true;
             if(key == u8"$ref") return true;
-            if(key == u8"$anchor") throw "JSON Schema keyword not implemented: $anchor";
+            if(key == u8"$anchor") return true;
             if(key == u8"$dynamicAnchor") throw "JSON Schema keyword not implemented: $dynamicAnchor";
             if(key == u8"$dynamicRef") throw "JSON Schema keyword not implemented: $dynamicRef";
             if(key == u8"$vocabulary") return true;
@@ -1878,9 +2146,9 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
             if(key == u8"title") return true;
             if(key == u8"description") return true;
             if(key == u8"default") return true;
-            if(key == u8"deprecated") throw "JSON Schema keyword not implemented: deprecated";
-            if(key == u8"readOnly") throw "JSON Schema keyword not implemented: readOnly";
-            if(key == u8"writeOnly") throw "JSON Schema keyword not implemented: writeOnly";
+            if(key == u8"deprecated") return true;
+            if(key == u8"readOnly") return true;
+            if(key == u8"writeOnly") return true;
             if(key == u8"examples") return true;
             if(key == u8"type") return true;
             if(key == u8"enum") return true;
@@ -1894,16 +2162,16 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
             if(key == u8"minLength") return true;
             if(key == u8"pattern") return true;
             if(key == u8"format") return true;
-            if(key == u8"contentMediaType") throw "JSON Schema keyword not implemented: contentMediaType";
-            if(key == u8"contentEncoding") throw "JSON Schema keyword not implemented: contentEncoding";
+            if(key == u8"contentMediaType") return true;
+            if(key == u8"contentEncoding") return true;
             if(key == u8"contentSchema") throw "JSON Schema keyword not implemented: contentSchema";
             if(key == u8"items") return true;
             if(key == u8"prefixItems") return true;
             if(key == u8"additionalItems") throw "JSON Schema keyword not implemented: additionalItems";
             if(key == u8"unevaluatedItems") throw "JSON Schema keyword not implemented: unevaluatedItems";
-            if(key == u8"contains") throw "JSON Schema keyword not implemented: contains";
-            if(key == u8"minContains") throw "JSON Schema keyword not implemented: minContains";
-            if(key == u8"maxContains") throw "JSON Schema keyword not implemented: maxContains";
+            if(key == u8"contains") return true;
+            if(key == u8"minContains") return true;
+            if(key == u8"maxContains") return true;
             if(key == u8"maxItems") true;
             if(key == u8"minItems") true;
             if(key == u8"uniqueItems") true;
@@ -1912,16 +2180,16 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
             if(key == u8"additionalProperties") return true;
             if(key == u8"unevaluatedProperties") throw "JSON Schema keyword not implemented: unevaluatedProperties";
             if(key == u8"required") return true;
-            if(key == u8"propertyNames") throw "JSON Schema keyword not implemented: propertyNames";
-            if(key == u8"minProperties") throw "JSON Schema keyword not implemented: minProperties";
-            if(key == u8"maxProperties") throw "JSON Schema keyword not implemented: maxProperties";
-            if(key == u8"dependentRequired") throw "JSON Schema keyword not implemented: dependentRequired";
-            if(key == u8"dependentSchemas") throw "JSON Schema keyword not implemented: dependentSchemas";
+            if(key == u8"propertyNames") return true;
+            if(key == u8"minProperties") return true;
+            if(key == u8"maxProperties") return true;
+            if(key == u8"dependentRequired") return true;
+            if(key == u8"dependentSchemas") return true;
             if(key == u8"dependencies") throw "JSON Schema keyword not implemented: dependencies";
             if(key == u8"allOf") return true;
             if(key == u8"anyOf") return true;
             if(key == u8"oneOf") return true;
-            if(key == u8"not") throw "JSON Schema keyword not implemented: not";
+            if(key == u8"not") return true;
             if(key == u8"if") return true;
             if(key == u8"then") return true;
             if(key == u8"else") return true;

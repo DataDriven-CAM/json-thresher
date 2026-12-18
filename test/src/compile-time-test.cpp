@@ -980,4 +980,116 @@ TEST_CASE("GBNF: if-then-else conditional branching") {
     CHECK_FALSE(validate_gbnf(gbnfView, R"({"kind": "local", "url": "https://example.com"})"));  // local requires "path", not "url"
 }
 
+TEST_CASE("GBNF: minProperties and maxProperties object bounds") {
+    static constexpr std::u8string_view sample_schema = u8R"({
+  "$schema": "https://json-schema.org",
+  "type": "object",
+  "minProperties": 1,
+  "maxProperties": 2,
+  "additionalProperties": { "type": "string" }
+})";
+
+    sylvanmats::metaphrase::GBackusNaurFormation<sample_schema.size()> gBackusNaurFormation{};
+    static constexpr auto gbnf = gBackusNaurFormation(sample_schema);
+    constexpr std::string_view gbnfView = gbnf.view();
+    std::cout << gbnfView << std::endl;
+
+    target_test_environment();
+    CHECK(validate_gbnf(gbnfView, R"({"a": "1"})"));
+    CHECK(validate_gbnf(gbnfView, R"({"a": "1", "b": "2"})"));
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({})"));                              // minProperties: 1 violated
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({"a": "1", "b": "2", "c": "3"})")); // maxProperties: 2 violated
+}
+
+TEST_CASE("GBNF: dependentRequired and dependentSchemas") {
+    static constexpr std::u8string_view sample_schema = u8R"({
+  "$schema": "https://json-schema.org",
+  "type": "object",
+  "properties": {
+    "name": { "type": "string" },
+    "credit_card": { "type": "string" },
+    "billing_address": { "type": "string" }
+  },
+  "required": ["name"],
+  "dependentRequired": {
+    "credit_card": ["billing_address"]
+  },
+  "additionalProperties": false
+})";
+
+    sylvanmats::metaphrase::GBackusNaurFormation<sample_schema.size()> gBackusNaurFormation{};
+    static constexpr auto gbnf = gBackusNaurFormation(sample_schema);
+    constexpr std::string_view gbnfView = gbnf.view();
+    std::cout << gbnfView << std::endl;
+
+    target_test_environment();
+    CHECK(validate_gbnf(gbnfView, R"({"name": "Alice"})"));
+    CHECK(validate_gbnf(gbnfView, R"({"name": "Alice", "credit_card": "4111", "billing_address": "123 Main St"})"));
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({"name": "Alice", "credit_card": "4111"})")); // missing billing_address
+}
+
+TEST_CASE("GBNF: propertyNames pattern and array contains") {
+    static constexpr std::u8string_view sample_schema = u8R"({
+  "$schema": "https://json-schema.org",
+  "type": "object",
+  "properties": {
+    "env": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[A-Z_]+$" },
+      "additionalProperties": { "type": "string" }
+    },
+    "roles": {
+      "type": "array",
+      "items": { "type": "string" },
+      "contains": { "const": "admin" }
+    }
+  },
+  "required": ["env", "roles"],
+  "additionalProperties": false
+})";
+
+    sylvanmats::metaphrase::GBackusNaurFormation<sample_schema.size()> gBackusNaurFormation{};
+    static constexpr auto gbnf = gBackusNaurFormation(sample_schema);
+    constexpr std::string_view gbnfView = gbnf.view();
+    std::cout << gbnfView << std::endl;
+
+    target_test_environment();
+    CHECK(validate_gbnf(gbnfView, R"({"env": {"BUILD_MODE": "release"}, "roles": ["user", "admin"]})"));
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({"env": {"buildMode": "release"}, "roles": ["user", "admin"]})")); // lowercase key fails propertyNames
+    CHECK_FALSE(validate_gbnf(gbnfView, R"({"env": {"BUILD_MODE": "release"}, "roles": ["user", "guest"]})")); // missing "admin"
+}
+
+TEST_CASE("GBNF: metadata annotations, dollar anchor, and not") {
+    static constexpr std::u8string_view sample_schema = u8R"({
+  "$schema": "https://json-schema.org",
+  "$defs": {
+    "node": {
+      "$anchor": "nodeAnchor",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "readOnly": true },
+        "legacy": { "type": "string", "deprecated": true },
+        "payload": {
+          "type": "string",
+          "contentEncoding": "base64",
+          "contentMediaType": "application/json"
+        }
+      },
+      "required": ["id"],
+      "not": { "required": ["legacy"] },
+      "additionalProperties": false
+    }
+  },
+  "$ref": "#nodeAnchor"
+})";
+
+    sylvanmats::metaphrase::GBackusNaurFormation<sample_schema.size()> gBackusNaurFormation{};
+    static constexpr auto gbnf = gBackusNaurFormation(sample_schema);
+    constexpr std::string_view gbnfView = gbnf.view();
+    std::cout << gbnfView << std::endl;
+
+    target_test_environment();
+    CHECK(validate_gbnf(gbnfView, R"({"id": "n1", "payload": "e30="})"));
+}
+
 }
