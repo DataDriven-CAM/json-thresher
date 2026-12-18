@@ -1401,7 +1401,7 @@ struct object_emit_state {
                             else if((edge_kind==EDGE_KIND_IF || edge_kind==EDGE_KIND_THEN || edge_kind==EDGE_KIND_ELSE)){
                                 parentStack.back().edge_kind=edge_kind;
                             }
-                            else if((edge_kind==EDGE_KIND_DEPENDENT_REQUIRED || edge_kind==EDGE_KIND_DEPENDENT_SCHEMAS)){
+                            else if((edge_kind==EDGE_KIND_DEPENDENT_REQUIRED || edge_kind==EDGE_KIND_DEPENDENT_SCHEMAS || edge_kind==EDGE_KIND_DEPENDENCIES)){
                                 parentStack.back().edge_kind=edge_kind;
                             }
                             else if(is_literal_key_mode && (edge_kind==EDGE_KIND_PROPERTIES || edge_kind==EDGE_KIND_PATTERN_PROPERTIES)){
@@ -2187,7 +2187,7 @@ array  ::= "[" ws ( value ( ws "," ws value )* ws )? "]"
             if(key == u8"maxProperties") return true;
             if(key == u8"dependentRequired") return true;
             if(key == u8"dependentSchemas") return true;
-            if(key == u8"dependencies") throw "JSON Schema keyword not implemented: dependencies";
+            if(key == u8"dependencies") return true;
             if(key == u8"allOf") return true;
             if(key == u8"anyOf") return true;
             if(key == u8"oneOf") return true;
